@@ -24,7 +24,7 @@ async function api(path, opts = {}) {
   const r = await fetch(path, init);
   const data = (r.headers.get("content-type") || "").includes("json") ? await r.json() : await r.text();
   if (r.status === 401) { location.href = "/login"; throw new Stale(); }
-  if (init.method === "GET" && token !== navToken) throw new Stale();
+  if (init.method === "GET" && !opts.keep && token !== navToken) throw new Stale();
   if (!r.ok) {
     const d = data && (data.error || data.detail);
     throw new Error(typeof d === "string" ? d : d ? JSON.stringify(d) : `Errore ${r.status}`);
@@ -52,7 +52,7 @@ function sheet(title, actions) {
 }
 
 async function loadMeta() {
-  META = await api("/api/meta");
+  META = await api("/api/meta", { keep: true }); // shared by every page: never dropped on navigation
   $("#counts").textContent = `${fmt(META.counts.sendable)} contattabili`;
 }
 const fieldLabel = (k) => (META.fields.find((f) => f.key === k) || {}).label || k;
@@ -129,7 +129,9 @@ function go(view, arg) {
   $("#main").innerHTML = '<p class="muted">Caricamento…</p>';
   window.scrollTo(0, 0);
   if (!views[view]) return location.reload(); // page and script out of step: load the new version
-  guard(() => views[view](arg));
+  const token = navToken;
+  // a tab tapped while the app is still starting waits for it, and startup never overrides it
+  guard(async () => { await metaReady; if (token === navToken) await views[view](arg); });
 }
 $$("#nav button").forEach((b) => (b.onclick = () => go(b.dataset.view)));
 
@@ -686,4 +688,6 @@ async function generalTab(el) {
   $("#gsave").onclick = () => guard(async () => { await api("/api/settings", { method: "PUT", body: { public_url: $("#purl").value } }); toast("Salvato"); });
 }
 
-loadMeta().then(() => go("contacts")).catch((e) => toast(e.message, true));
+const metaReady = loadMeta();
+metaReady.catch((e) => toast(e.message, true));
+go("contacts");
