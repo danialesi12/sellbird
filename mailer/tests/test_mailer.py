@@ -1,0 +1,282 @@
+import json
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from mailer import merge, providers, segments, sender
+from mailer.app import create_app
+from mailer.db import DB
+
+CSV = """EMAIL,FNAME,PAESE,LINGUA,ETA,BENEFICIO,STATUS
+anna@example.com,Anna,Italy,it,34,Risparmi tempo,confirmed
+bob@example.org,Bob,United States,en,51,,confirmed
+carla@example.net,carla,Italy,it,,,unsubscribed
+dan@example.com,,Germany,de,29,Meno errori,blacklisted
+not-an-email,X,Italy,it,1,,confirmed
+"""
+
+
+@pytest.fixture
+def db():
+    d = DB(":memory:")
+    d.import_csv(CSV)
+    return d
+
+
+def where(db, rules):
+    w, p = segments.to_sql(rules, db.field_keys())
+    return sorted(r["email"] for r in db.q(f"SELECT email FROM contacts c WHERE {w}", p))
+
+
+# ---- import & fields
+def test_import_creates_fields_and_skips_invalid(db):
+    keys = db.field_keys()
+    assert {"EMAIL", "STATUS", "FNAME", "PAESE", "LINGUA", "ETA", "BENEFICIO"} <= keys
+    assert db.one("SELECT COUNT(*) n FROM contacts")["n"] == 4
+    assert db.one("SELECT status FROM contacts WHERE email='carla@example.net'")["status"] == "unsubscribed"
+
+
+def test_reimport_never_resubscribes(db):
+    db.import_csv("EMAIL,STATUS,FNAME\ncarla@example.net,confirmed,Carla\n")
+    row = db.get_contact(db.one("SELECT id FROM contacts WHERE email='carla@example.net'")["id"])
+    assert row["status"] == "unsubscribed" and row["fields"]["FNAME"] == "Carla"
+
+
+def test_add_and_delete_field(db):
+    db.add_field("citta", "Città")
+    assert "CITTA" in db.field_keys()
+    with pytest.raises(ValueError):
+        db.add_field("CITTA")
+    cid = db.one("SELECT id FROM contacts WHERE email='anna@example.com'")["id"]
+    db.update_contact(cid, {"CITTA": "Roma"})
+    assert db.get_contact(cid)["fields"]["CITTA"] == "Roma"
+    db.delete_field("CITTA")
+    assert "CITTA" not in db.get_contact(cid)["fields"]
+    with pytest.raises(ValueError):
+        db.delete_field("EMAIL")
+
+
+# ---- segmentation
+def test_segment_operators(db):
+    assert where(db, {"match": "all", "rules": [{"field": "PAESE", "op": "eq", "value": "italy"}]}) == \
+        ["anna@example.com", "carla@example.net"]
+    assert where(db, {"match": "all", "rules": [{"field": "ETA", "op": "gt", "value": "30"}]}) == \
+        ["anna@example.com", "bob@example.org"]
+    assert where(db, {"match": "all", "rules": [{"field": "BENEFICIO", "op": "empty"}]}) == \
+        ["bob@example.org", "carla@example.net"]
+    assert where(db, {"match": "all", "rules": [{"field": "LINGUA", "op": "in", "value": "de, en"}]}) == \
+        ["bob@example.org", "dan@example.com"]
+    assert where(db, {"match": "all", "rules": [{"field": "EMAIL", "op": "ends", "value": "example.com"}]}) == \
+        ["anna@example.com", "dan@example.com"]
+    assert where(db, {"match": "all", "rules": [{"field": "FNAME", "op": "regex", "value": "^[ab]"}]}) == \
+        ["anna@example.com", "bob@example.org"]
+
+
+def test_segment_nested_groups(db):
+    rules = {"match": "all", "rules": [
+        {"field": "STATUS", "op": "eq", "value": "confirmed"},
+        {"match": "any", "rules": [{"field": "PAESE", "op": "eq", "value": "Italy"},
+                                   {"field": "LINGUA", "op": "eq", "value": "en"}]},
+    ]}
+    assert where(db, rules) == ["anna@example.com", "bob@example.org"]
+
+
+def test_segment_rejects_unknown_field_and_injection(db):
+    with pytest.raises(segments.SegmentError):
+        segments.to_sql({"rules": [{"field": "NOPE", "op": "eq", "value": "x"}]}, db.field_keys())
+    rules = {"rules": [{"field": "FNAME", "op": "eq", "value": "x' OR 1=1 --"}]}
+    assert where(db, rules) == []
+
+
+# ---- merge tags
+def test_merge_tags():
+    v = {"FNAME": "anna", "BENEFICIO": "", "LINGUA": "it", "NOTE": "<b>x</b>"}
+    assert merge.render("Ciao {{FNAME:title}}", v) == "Ciao Anna"
+    assert merge.render("Ciao {{lname|amico}}", v) == "Ciao amico"
+    assert merge.render("{{#if BENEFICIO}}B{{else}}no{{/if}}", v) == "no"
+    assert merge.render("{{#if LINGUA = it}}Ciao{{else}}Hello{{/if}} {{#if LINGUA != it}}x{{/if}}", v) == "Ciao "
+    assert merge.render("{{NOTE}}", v, html=True) == "&lt;b&gt;x&lt;/b&gt;"
+    assert merge.render("{{FNAME|L'amico}}", {}) == "L'amico"
+    assert merge.unknown_tags({"FNAME"}, "{{FNAME}} {{FOO}} {{UNSUBSCRIBE_URL}}") == ["FOO"]
+
+
+# ---- providers: request shapes
+def capture(type_, config, status=200, payload=None):
+    seen = {}
+
+    def handler(request):
+        seen["url"] = str(request.url)
+        seen["auth"] = request.headers.get("authorization")
+        seen["idem"] = request.headers.get("idempotency-key")
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(status, json=payload if payload is not None else {"id": "m1"})
+
+    msg = providers.Message(to="anna@example.com", subject="S", html="<p>H</p>", text="H",
+                            from_email="news@example.com", from_name="News", reply_to="r@example.com",
+                            headers={"List-Unsubscribe": "<https://example.com/u/1>"}, idempotency_key="c1-s1")
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        res = providers.send(type_, config, msg, client)
+    return seen, res
+
+
+def test_resend_request():
+    seen, res = capture("resend", {"api_key": "re_test"})
+    assert seen["url"] == "https://api.resend.com/emails"
+    assert seen["auth"] == "Bearer re_test" and seen["idem"] == "c1-s1"
+    assert seen["body"]["from"] == "News <news@example.com>" and seen["body"]["to"] == ["anna@example.com"]
+    assert seen["body"]["headers"]["List-Unsubscribe"] and res.ok and res.message_id == "m1"
+
+
+def test_telnyx_request():
+    seen, res = capture("telnyx", {"api_key": "KEY", "sandbox_mode": "si"}, payload={"data": {"id": "t1"}})
+    assert seen["url"] == "https://api.telnyx.com/v2/email_messages"
+    b = seen["body"]
+    assert b["from"] == "news@example.com" and b["from_name"] == "News" and b["to"] == ["anna@example.com"]
+    assert b["html_body"] == "<p>H</p>" and b["text_body"] == "H" and b["sandbox_mode"] is True
+    assert res.ok and res.message_id == "t1"
+
+
+def test_mailsenpai_request_and_suppressed():
+    seen, res = capture("mailsenpai", {"api_key": "msp_x"},
+                        payload={"ok": True, "inviato": True, "id_messaggio": "abc@example.com"})
+    assert seen["url"] == "https://app.mailsenpai.com/relay/v1/send"
+    assert seen["body"]["to"] == "anna@example.com" and seen["body"]["from_name"] == "News"
+    assert res.ok and res.message_id == "abc@example.com"
+    _, res = capture("mailsenpai", {"api_key": "msp_x"}, payload={"ok": True, "inviato": False, "motivo": "soppresso"})
+    assert not res.ok and res.skipped
+
+
+def test_errors_classified():
+    _, res = capture("resend", {"api_key": "k"}, status=429, payload={"message": "slow down"})
+    assert res.retryable and not res.stop
+    _, res = capture("resend", {"api_key": "k"}, status=401, payload={"message": "bad key"})
+    assert res.stop
+    _, res = capture("mailsenpai", {"api_key": "k"}, status=400, payload={"ok": False, "errore": "manca oggetto"})
+    assert not res.retryable and "manca oggetto" in res.error
+
+
+def test_body_template_override():
+    tpl = json.dumps({"sender": "{{from}}", "rcpt": ["{{to}}"], "h": "{{headers}}", "s": "Re: {{subject}}"})
+    seen, _ = capture("telnyx", {"api_key": "k", "body_template": tpl})
+    assert seen["body"] == {"sender": "News <news@example.com>", "rcpt": ["anna@example.com"],
+                            "h": {"List-Unsubscribe": "<https://example.com/u/1>"}, "s": "Re: S"}
+
+
+# ---- sending
+def setup_campaign(db, segment_rules=None, daily_limit=0):
+    pid = db.x("INSERT INTO providers(name,type,config,from_email,rate_per_second,daily_limit,created_at) "
+               "VALUES('P','resend','{\"api_key\":\"k\"}','news@example.com',0,?,'now')", (daily_limit,))
+    sid = None
+    if segment_rules:
+        sid = db.x("INSERT INTO segments(name,rules,created_at,updated_at) VALUES('S',?,'n','n')",
+                   (json.dumps(segment_rules),))
+    cid = db.x("INSERT INTO campaigns(name,segment_id,provider_id,subject,html,created_at) "
+               "VALUES('C',?,?,'Ciao {{FNAME|amico}}','<p>{{#if BENEFICIO}}{{BENEFICIO}}{{/if}}</p>','now')",
+               (sid, pid))
+    return cid
+
+
+def test_campaign_sends_only_to_sendable(db):
+    cid = setup_campaign(db)
+    sent = []
+
+    def fake(type_, config, msg):
+        sent.append(msg)
+        return providers.Result(True, message_id=f"id-{len(sent)}")
+
+    stats = sender.start_campaign(db, cid)
+    assert stats["total"] == 2  # unsubscribed and blacklisted excluded
+    w = sender.Worker(db, send_fn=fake, sleep=lambda s: None)
+    while w.tick():
+        if db.one("SELECT status FROM campaigns WHERE id=?", (cid,))["status"] == "done":
+            break
+    assert sorted(m.to for m in sent) == ["anna@example.com", "bob@example.org"]
+    anna = next(m for m in sent if m.to == "anna@example.com")
+    assert anna.subject == "Ciao Anna" and "Risparmi tempo" in anna.html
+    assert anna.headers["List-Unsubscribe"].startswith("<http")
+    assert sender.campaign_stats(db, cid)["sent"] == 2
+
+
+def test_stop_error_pauses_and_retry_limit(db):
+    cid = setup_campaign(db)
+    sender.start_campaign(db, cid)
+    w = sender.Worker(db, send_fn=lambda *a: providers.Result(False, error="bad key", stop=True), sleep=lambda s: None)
+    w.tick()
+    camp = db.one("SELECT * FROM campaigns WHERE id=?", (cid,))
+    assert camp["status"] == "paused" and camp["last_error"] == "bad key"
+    sender.start_campaign(db, cid)
+    w = sender.Worker(db, send_fn=lambda *a: providers.Result(False, error="503", retryable=True), sleep=lambda s: None)
+    for _ in range(sender.MAX_ATTEMPTS + 1):
+        w.tick()
+    assert sender.campaign_stats(db, cid).get("failed") == 2
+
+
+def test_daily_limit_pauses(db):
+    cid = setup_campaign(db, daily_limit=1)
+    sender.start_campaign(db, cid)
+    w = sender.Worker(db, send_fn=lambda *a: providers.Result(True, message_id="x"), sleep=lambda s: None)
+    w.tick()
+    camp = db.one("SELECT * FROM campaigns WHERE id=?", (cid,))
+    assert camp["status"] == "paused" and "Limite giornaliero" in camp["last_error"]
+    assert sender.campaign_stats(db, cid)["sent"] == 1
+
+
+def test_start_rejects_unknown_tags(db):
+    cid = setup_campaign(db)
+    db.x("UPDATE campaigns SET subject='Ciao {{NOME_SBAGLIATO}}' WHERE id=?", (cid,))
+    with pytest.raises(ValueError, match="NOME_SBAGLIATO"):
+        sender.start_campaign(db, cid)
+
+
+# ---- API
+@pytest.fixture
+def client(db):
+    return TestClient(create_app(db, start_worker=False))
+
+
+def test_api_flow(client, db):
+    assert client.get("/").status_code == 200
+    assert client.get("/manifest.webmanifest").json()["display"] == "standalone"
+    assert client.get("/sw.js").status_code == 200
+    r = client.post("/api/fields", json={"key": "citta", "label": "Città"})
+    assert r.json()["key"] == "CITTA"
+    rules = {"match": "all", "rules": [{"field": "PAESE", "op": "eq", "value": "Italy"}]}
+    r = client.get("/api/contacts", params={"rules": json.dumps(rules)})
+    assert r.json()["total"] == 2
+    seg = client.post("/api/segments", json={"name": "Italia", "rules": rules}).json()
+    assert seg["sendable"] == 1 and seg["total"] == 2
+    r = client.post("/api/providers", json={"type": "mailsenpai", "from_email": "news@example.com",
+                                            "config": {"api_key": "msp_secret_value"}})
+    prov = r.json()
+    assert prov["config"]["api_key"].startswith("••••") and "secret" not in json.dumps(prov)
+    # saving the masked value keeps the stored key
+    client.put(f"/api/providers/{prov['id']}", json={**prov, "config": prov["config"]})
+    stored = json.loads(db.one("SELECT config FROM providers WHERE id=?", (prov["id"],))["config"])
+    assert stored["api_key"] == "msp_secret_value"
+    camp = client.post("/api/campaigns", json={"name": "C", "segment_id": seg["id"], "provider_id": prov["id"],
+                                               "subject": "Ciao {{FNAME}}", "html": "<p>x</p>"}).json()
+    assert camp["audience"] == 1
+    pv = client.post("/api/preview", json={"subject": "Ciao {{FNAME}}", "html": "<p>{{FNAME}}</p>",
+                                           "segment_id": seg["id"]}).json()
+    assert pv["subject"] == "Ciao Anna"
+    assert client.post(f"/api/campaigns/{camp['id']}/start", json={}).status_code == 400  # needs INVIA
+    assert client.post(f"/api/campaigns/{camp['id']}/start", json={"confirm": "INVIA"}).json()["total"] == 1
+
+
+def test_unsubscribe_link(client, db):
+    cid = db.one("SELECT id FROM contacts WHERE email='anna@example.com'")["id"]
+    token = sender.unsubscribe_token(db, cid)
+    assert client.get(f"/u/{token}").status_code == 200
+    assert db.get_contact(cid)["status"] == "confirmed"  # GET only shows the confirm button
+    assert client.post(f"/u/{token}").status_code == 200
+    assert db.get_contact(cid)["status"] == "unsubscribed"
+    assert client.post(f"/u/{cid}.deadbeef").status_code == 404
+
+
+def test_password_protection(db, monkeypatch):
+    monkeypatch.setenv("MAILER_PASSWORD", "pw")
+    c = TestClient(create_app(db, start_worker=False))
+    assert c.get("/api/meta").status_code == 401
+    assert c.get("/api/meta", auth=("x", "pw")).status_code == 200
+    assert c.get("/manifest.webmanifest").status_code == 200

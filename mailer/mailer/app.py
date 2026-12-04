@@ -1,0 +1,532 @@
+"""Web app: JSON API + a single-page UI served from mailer/static."""
+from __future__ import annotations
+
+import base64
+import gzip
+import json
+import os
+import secrets
+from pathlib import Path
+
+from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+
+from . import merge, providers, segments, sender
+from .db import DB, SUPPRESSED_STATUSES, json_path, now
+
+STATIC = Path(__file__).resolve().parent.parent / "static"
+
+
+def create_app(db: DB | None = None, start_worker: bool = True) -> FastAPI:
+    db = db or DB()
+    app = FastAPI(title="Mailer")
+    app.state.db = db
+    worker = sender.Worker(db)
+    app.state.worker = worker
+    password = os.environ.get("MAILER_PASSWORD", "")
+
+    if start_worker:
+        @app.on_event("startup")
+        def _start():
+            worker.start()
+
+        @app.on_event("shutdown")
+        def _stop():
+            worker.stop()
+
+    @app.middleware("http")
+    async def auth(request: Request, call_next):
+        public = request.url.path.startswith(("/u/", "/static/icon")) or request.url.path in ("/manifest.webmanifest", "/sw.js")
+        if password and not public:
+            hdr = request.headers.get("authorization", "")
+            ok = False
+            if hdr.lower().startswith("basic "):
+                try:
+                    _, pwd = base64.b64decode(hdr[6:]).decode().split(":", 1)
+                    ok = secrets.compare_digest(pwd, password)
+                except (ValueError, UnicodeDecodeError):
+                    ok = False
+            if not ok:
+                return Response(status_code=401, headers={"WWW-Authenticate": 'Basic realm="mailer"'})
+        return await call_next(request)
+
+    @app.exception_handler(ValueError)
+    async def value_error(_, exc: ValueError):
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+    @app.exception_handler(KeyError)
+    async def key_error(_, exc: KeyError):
+        return JSONResponse({"error": f"Non trovato: {exc}"}, status_code=404)
+
+    # ---- UI ------------------------------------------------------------------
+    @app.get("/", include_in_schema=False)
+    def index():
+        return FileResponse(STATIC / "index.html")
+
+    @app.get("/manifest.webmanifest", include_in_schema=False)
+    def manifest():
+        return FileResponse(STATIC / "manifest.webmanifest", media_type="application/manifest+json")
+
+    @app.get("/sw.js", include_in_schema=False)
+    def service_worker():
+        # served from the root so the worker's scope covers the whole app
+        return FileResponse(STATIC / "sw.js", media_type="text/javascript", headers={"Cache-Control": "no-cache"})
+
+    @app.get("/static/{name}", include_in_schema=False)
+    def static(name: str):
+        path = (STATIC / name).resolve()
+        if path.parent != STATIC.resolve() or not path.is_file():
+            raise HTTPException(404)
+        return FileResponse(path)
+
+    # ---- meta / settings -----------------------------------------------------
+    @app.get("/api/meta")
+    def meta():
+        return {
+            "fields": db.fields(),
+            "operators": segments.OPERATORS,
+            "no_value_ops": sorted(segments.NO_VALUE),
+            "provider_types": {k: {"label": v["label"], "config": v["config"], "docs": v.get("docs", "")}
+                               for k, v in providers.PROVIDER_TYPES.items()},
+            "system_tags": sorted(merge.SYSTEM_TAGS),
+            "suppressed_statuses": list(SUPPRESSED_STATUSES),
+            "settings": {"public_url": db.get_setting("public_url")},
+            "counts": {
+                "contacts": db.one("SELECT COUNT(*) n FROM contacts")["n"],
+                "sendable": db.one("SELECT COUNT(*) n FROM contacts WHERE status NOT IN (%s)" %
+                                   ",".join("?" * len(SUPPRESSED_STATUSES)), SUPPRESSED_STATUSES)["n"],
+            },
+        }
+
+    @app.put("/api/settings")
+    def put_settings(body: dict = Body(...)):
+        if "public_url" in body:
+            url = str(body["public_url"] or "").strip().rstrip("/")
+            if url and not url.startswith(("http://", "https://")):
+                raise ValueError("L'indirizzo pubblico deve iniziare con http:// o https://")
+            db.set_setting("public_url", url)
+        return {"ok": True}
+
+    # ---- fields ----------------------------------------------------------------
+    @app.get("/api/fields")
+    def list_fields():
+        return db.fields()
+
+    @app.post("/api/fields")
+    def create_field(body: dict = Body(...)):
+        return db.add_field(body.get("key", ""), body.get("label", ""), body.get("type", "text"))
+
+    @app.patch("/api/fields/{key}")
+    def patch_field(key: str, body: dict = Body(...)):
+        db.update_field(key, body.get("label"), body.get("type"))
+        return {"ok": True}
+
+    @app.delete("/api/fields/{key}")
+    def remove_field(key: str):
+        db.delete_field(key)
+        return {"ok": True}
+
+    @app.get("/api/fields/{key}/values")
+    def field_values(key: str, limit: int = 50):
+        if key not in db.field_keys():
+            raise KeyError(key)
+        expr, p = segments.field_expr(key)
+        rows = db.q(f"SELECT COALESCE(CAST({expr} AS TEXT),'') v, COUNT(*) n FROM contacts c "
+                    f"GROUP BY v ORDER BY n DESC LIMIT ?", [*p, min(limit, 500)])
+        distinct = db.one(f"SELECT COUNT(DISTINCT COALESCE(CAST({expr} AS TEXT),'')) n FROM contacts c", p)["n"]
+        return {"values": [{"value": r["v"], "count": r["n"]} for r in rows], "distinct": distinct}
+
+    # ---- contacts --------------------------------------------------------------
+    def where_for(rules, segment_id, q: str = "", include_suppressed: bool = True):
+        if rules:
+            rules = json.loads(rules) if isinstance(rules, str) else rules
+            where, params = segments.to_sql(rules, db.field_keys())
+        elif segment_id:
+            where, params = sender.segment_where(db, segment_id)
+        else:
+            where, params = "1", []
+        if q:
+            where = f"({where}) AND (c.email LIKE ? OR c.data LIKE ?)"
+            params = [*params, f"%{q}%", f"%{q}%"]
+        if not include_suppressed:
+            marks = ",".join("?" * len(SUPPRESSED_STATUSES))
+            where = f"({where}) AND c.status NOT IN ({marks})"
+            params = [*params, *SUPPRESSED_STATUSES]
+        return where, params
+
+    @app.get("/api/contacts")
+    def list_contacts(rules: str = "", segment_id: int = 0, q: str = "", page: int = 1, per_page: int = 50,
+                      sort: str = "id", desc: bool = False):
+        where, params = where_for(rules, segment_id, q)
+        per_page = max(1, min(per_page, 500))
+        if sort in ("id", "email", "status", "created_at"):
+            order = f"c.{sort}"
+            oparams = []
+        elif sort in db.field_keys():
+            order, oparams = "json_extract(c.data, ?)", [json_path(sort)]
+        else:
+            order, oparams = "c.id", []
+        total = db.one(f"SELECT COUNT(*) n FROM contacts c WHERE {where}", params)["n"]
+        rows = db.q(f"SELECT * FROM contacts c WHERE {where} ORDER BY {order} {'DESC' if desc else 'ASC'}, c.id "
+                    f"LIMIT ? OFFSET ?", [*params, *oparams, per_page, (max(page, 1) - 1) * per_page])
+        return {"total": total, "page": page, "per_page": per_page,
+                "contacts": [db.contact_dict(r) for r in rows]}
+
+    @app.post("/api/contacts")
+    def add_contact(body: dict = Body(...)):
+        values = body.get("fields", body)
+        email = str(values.get("EMAIL", "")).strip().lower()
+        if db.one("SELECT id FROM contacts WHERE email=?", (email,)):
+            raise ValueError(f"Esiste già un contatto con email {email}")
+        cid, _ = db.upsert_contact(values)
+        return db.get_contact(cid)
+
+    @app.get("/api/contacts/export")
+    def export(rules: str = "", segment_id: int = 0, q: str = ""):
+        where, params = where_for(rules, segment_id, q)
+        return Response(db.export_csv(where, params), media_type="text/csv",
+                        headers={"Content-Disposition": 'attachment; filename="contatti.csv"'})
+
+    @app.post("/api/contacts/import")
+    async def import_contacts(request: Request, create_fields: bool = True, overwrite: bool = True):
+        raw = await request.body()
+        if raw[:2] == b"\x1f\x8b":
+            raw = gzip.decompress(raw)
+        text = raw.decode("utf-8-sig", errors="replace")
+        return db.import_csv(text, create_fields=create_fields, overwrite=overwrite)
+
+    @app.post("/api/contacts/bulk_set")
+    def bulk_set(body: dict = Body(...)):
+        where, params = where_for(body.get("rules"), body.get("segment_id"), body.get("q", ""))
+        n = db.bulk_set(f"SELECT c.id FROM contacts c WHERE {where}", params, body["field"], str(body.get("value", "")))
+        return {"updated": n}
+
+    @app.post("/api/contacts/bulk_delete")
+    def bulk_delete(body: dict = Body(...)):
+        if body.get("confirm") != "ELIMINA":
+            raise ValueError("Conferma scrivendo ELIMINA")
+        where, params = where_for(body.get("rules"), body.get("segment_id"), body.get("q", ""))
+        with db.lock:
+            cur = db.conn.execute(f"DELETE FROM contacts WHERE id IN (SELECT c.id FROM contacts c WHERE {where})",
+                                  params)
+            db.conn.commit()
+        return {"deleted": cur.rowcount}
+
+    @app.get("/api/contacts/{cid}")
+    def get_contact(cid: int):
+        c = db.get_contact(cid)
+        if not c:
+            raise KeyError(cid)
+        return c
+
+    @app.patch("/api/contacts/{cid}")
+    def patch_contact(cid: int, body: dict = Body(...)):
+        return db.update_contact(cid, body.get("fields", body))
+
+    @app.delete("/api/contacts/{cid}")
+    def delete_contact(cid: int):
+        db.delete_contact(cid)
+        return {"ok": True}
+
+    # ---- segments ----------------------------------------------------------------
+    def seg_out(r):
+        rules = json.loads(r["rules"])
+        labels = {f["key"]: f["label"] for f in db.fields()}
+        try:
+            where, params = segments.to_sql(rules, db.field_keys())
+            marks = ",".join("?" * len(SUPPRESSED_STATUSES))
+            row = db.one(f"SELECT COUNT(*) total, COALESCE(SUM(c.status NOT IN ({marks})),0) sendable "
+                         f"FROM contacts c WHERE {where}", [*SUPPRESSED_STATUSES, *params])
+            total, count, error = row["total"], row["sendable"], ""
+        except ValueError as e:
+            count, total, error = 0, 0, str(e)
+        return {"id": r["id"], "name": r["name"], "rules": rules, "description": segments.describe(rules, labels),
+                "sendable": count, "total": total, "error": error, "updated_at": r["updated_at"]}
+
+    @app.get("/api/segments")
+    def list_segments():
+        return [seg_out(r) for r in db.q("SELECT * FROM segments ORDER BY name")]
+
+    @app.post("/api/segments/preview")
+    def preview_segment(body: dict = Body(...)):
+        rules = body.get("rules") or {}
+        where, params = segments.to_sql(rules, db.field_keys())
+        total = db.one(f"SELECT COUNT(*) n FROM contacts c WHERE {where}", params)["n"]
+        marks = ",".join("?" * len(SUPPRESSED_STATUSES))
+        sendable = db.one(f"SELECT COUNT(*) n FROM contacts c WHERE ({where}) AND c.status NOT IN ({marks})",
+                          [*params, *SUPPRESSED_STATUSES])["n"]
+        sample = db.q(f"SELECT * FROM contacts c WHERE {where} ORDER BY c.id LIMIT 10", params)
+        return {"total": total, "sendable": sendable, "sample": [db.contact_dict(r) for r in sample]}
+
+    @app.post("/api/segments")
+    def create_segment(body: dict = Body(...)):
+        name = (body.get("name") or "").strip()
+        if not name:
+            raise ValueError("Dai un nome al segmento")
+        rules = body.get("rules") or {"match": "all", "rules": []}
+        segments.to_sql(rules, db.field_keys())  # validate
+        sid = db.x("INSERT INTO segments(name, rules, created_at, updated_at) VALUES(?,?,?,?)",
+                   (name, json.dumps(rules, ensure_ascii=False), now(), now()))
+        return seg_out(db.one("SELECT * FROM segments WHERE id=?", (sid,)))
+
+    @app.put("/api/segments/{sid}")
+    def update_segment(sid: int, body: dict = Body(...)):
+        if not db.one("SELECT id FROM segments WHERE id=?", (sid,)):
+            raise KeyError(sid)
+        rules = body.get("rules") or {"match": "all", "rules": []}
+        segments.to_sql(rules, db.field_keys())
+        db.x("UPDATE segments SET name=?, rules=?, updated_at=? WHERE id=?",
+             ((body.get("name") or "").strip() or "Segmento", json.dumps(rules, ensure_ascii=False), now(), sid))
+        return seg_out(db.one("SELECT * FROM segments WHERE id=?", (sid,)))
+
+    @app.delete("/api/segments/{sid}")
+    def delete_segment(sid: int):
+        db.x("DELETE FROM segments WHERE id=?", (sid,))
+        return {"ok": True}
+
+    # ---- providers -----------------------------------------------------------------
+    def prov_out(r):
+        d = dict(r)
+        cfg = json.loads(d["config"] or "{}")
+        secret = providers.secret_keys(d["type"])
+        d["config"] = {k: ("••••" + str(v)[-4:] if k in secret and v else v) for k, v in cfg.items()}
+        d["sent_today"] = sender.sent_today(db, d["id"])
+        return d
+
+    def prov_values(body: dict, existing: dict | None = None) -> dict:
+        type_ = body.get("type") or (existing or {}).get("type")
+        if type_ not in providers.PROVIDER_TYPES:
+            raise ValueError("Tipo di fornitore non valido")
+        old_cfg = json.loads((existing or {}).get("config") or "{}")
+        new_cfg = {}
+        secret = providers.secret_keys(type_)
+        for f in providers.PROVIDER_TYPES[type_]["config"]:
+            v = (body.get("config") or {}).get(f["key"], "")
+            v = "" if v is None else str(v)
+            if f["key"] in secret and (v.startswith("••••") or v == ""):
+                v = old_cfg.get(f["key"], "")  # keep the stored secret
+            new_cfg[f["key"]] = v
+        for f in providers.PROVIDER_TYPES[type_]["config"]:
+            if f.get("required") and not new_cfg.get(f["key"]):
+                raise ValueError(f"Manca: {f['label']}")
+        if new_cfg.get("body_template", "").strip():
+            json.loads(new_cfg["body_template"])
+        from_email = (body.get("from_email") or "").strip()
+        if not from_email or "@" not in from_email:
+            raise ValueError("Indica l'indirizzo mittente")
+        return {
+            "name": (body.get("name") or providers.PROVIDER_TYPES[type_]["label"]).strip(),
+            "type": type_, "config": json.dumps(new_cfg),
+            "from_email": from_email, "from_name": (body.get("from_name") or "").strip(),
+            "reply_to": (body.get("reply_to") or "").strip(),
+            "rate_per_second": float(body.get("rate_per_second") or 2),
+            "daily_limit": int(body.get("daily_limit") or 0),
+        }
+
+    @app.get("/api/providers")
+    def list_providers():
+        return [prov_out(r) for r in db.q("SELECT * FROM providers ORDER BY id")]
+
+    @app.post("/api/providers")
+    def create_provider(body: dict = Body(...)):
+        v = prov_values(body)
+        pid = db.x("INSERT INTO providers(name,type,config,from_email,from_name,reply_to,rate_per_second,daily_limit,"
+                   "created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                   (v["name"], v["type"], v["config"], v["from_email"], v["from_name"], v["reply_to"],
+                    v["rate_per_second"], v["daily_limit"], now()))
+        return prov_out(db.one("SELECT * FROM providers WHERE id=?", (pid,)))
+
+    @app.put("/api/providers/{pid}")
+    def update_provider(pid: int, body: dict = Body(...)):
+        row = db.one("SELECT * FROM providers WHERE id=?", (pid,))
+        if not row:
+            raise KeyError(pid)
+        v = prov_values(body, dict(row))
+        db.x("UPDATE providers SET name=?,type=?,config=?,from_email=?,from_name=?,reply_to=?,rate_per_second=?,"
+             "daily_limit=? WHERE id=?",
+             (v["name"], v["type"], v["config"], v["from_email"], v["from_name"], v["reply_to"],
+              v["rate_per_second"], v["daily_limit"], pid))
+        return prov_out(db.one("SELECT * FROM providers WHERE id=?", (pid,)))
+
+    @app.delete("/api/providers/{pid}")
+    def delete_provider(pid: int):
+        if db.one("SELECT id FROM campaigns WHERE provider_id=? AND status='sending'", (pid,)):
+            raise ValueError("Il fornitore è in uso da una campagna in invio")
+        db.x("DELETE FROM providers WHERE id=?", (pid,))
+        return {"ok": True}
+
+    @app.post("/api/providers/{pid}/test")
+    def test_provider(pid: int, body: dict = Body(...)):
+        to = (body.get("to") or "").strip()
+        if "@" not in to:
+            raise ValueError("Indica un indirizzo di prova")
+        camp = {"name": "Prova", "subject": "Prova di invio",
+                "html": "<p>Questa è un'email di prova inviata dal Mailer.</p>", "text": ""}
+        res = sender.send_test(db, camp, pid, to)
+        return {"ok": res.ok, "message_id": res.message_id, "error": res.error}
+
+    # ---- campaigns -----------------------------------------------------------------
+    def camp_out(r):
+        d = dict(r)
+        d["stats"] = sender.campaign_stats(db, d["id"])
+        d["unknown_tags"] = merge.unknown_tags(db.field_keys(), d["subject"], d["html"], d["text"])
+        try:
+            d["audience"] = sender.audience_count(db, d["segment_id"]) if d["status"] == "draft" else d["stats"]["total"]
+        except ValueError:
+            d["audience"] = 0
+        return d
+
+    CAMPAIGN_FIELDS = ("name", "segment_id", "provider_id", "subject", "html", "text")
+
+    @app.get("/api/campaigns")
+    def list_campaigns():
+        return [camp_out(r) for r in db.q("SELECT * FROM campaigns ORDER BY id DESC")]
+
+    @app.get("/api/campaigns/{cid}")
+    def get_campaign(cid: int):
+        r = db.one("SELECT * FROM campaigns WHERE id=?", (cid,))
+        if not r:
+            raise KeyError(cid)
+        return camp_out(r)
+
+    @app.post("/api/campaigns")
+    def create_campaign(body: dict = Body(...)):
+        v = {k: body.get(k) for k in CAMPAIGN_FIELDS}
+        cid = db.x("INSERT INTO campaigns(name,segment_id,provider_id,subject,html,text,created_at) "
+                   "VALUES(?,?,?,?,?,?,?)",
+                   ((v["name"] or "Nuova campagna").strip(), v["segment_id"] or None, v["provider_id"] or None,
+                    v["subject"] or "", v["html"] or "", v["text"] or "", now()))
+        return get_campaign(cid)
+
+    @app.put("/api/campaigns/{cid}")
+    def update_campaign(cid: int, body: dict = Body(...)):
+        r = db.one("SELECT * FROM campaigns WHERE id=?", (cid,))
+        if not r:
+            raise KeyError(cid)
+        if r["status"] != "draft":
+            # once started, only the provider may change (e.g. to switch provider while paused)
+            if r["status"] == "paused" and set(body) <= {"provider_id"}:
+                db.x("UPDATE campaigns SET provider_id=? WHERE id=?", (body["provider_id"], cid))
+                return get_campaign(cid)
+            raise ValueError("Una campagna avviata non si può modificare (in pausa puoi cambiare il fornitore)")
+        v = {k: body.get(k, r[k]) for k in CAMPAIGN_FIELDS}
+        db.x("UPDATE campaigns SET name=?,segment_id=?,provider_id=?,subject=?,html=?,text=? WHERE id=?",
+             (v["name"], v["segment_id"] or None, v["provider_id"] or None, v["subject"] or "", v["html"] or "",
+              v["text"] or "", cid))
+        return get_campaign(cid)
+
+    @app.delete("/api/campaigns/{cid}")
+    def delete_campaign(cid: int):
+        r = db.one("SELECT status FROM campaigns WHERE id=?", (cid,))
+        if r and r["status"] == "sending":
+            raise ValueError("Metti in pausa la campagna prima di eliminarla")
+        db.x("DELETE FROM sends WHERE campaign_id=?", (cid,))
+        db.x("DELETE FROM campaigns WHERE id=?", (cid,))
+        return {"ok": True}
+
+    @app.post("/api/campaigns/{cid}/duplicate")
+    def duplicate_campaign(cid: int):
+        r = db.one("SELECT * FROM campaigns WHERE id=?", (cid,))
+        if not r:
+            raise KeyError(cid)
+        return create_campaign({**dict(r), "name": r["name"] + " (copia)"})
+
+    @app.post("/api/preview")
+    def preview(body: dict = Body(...)):
+        """Render subject/html/text for one contact (any draft content, saved or not)."""
+        camp = {k: body.get(k, "") or "" for k in ("name", "subject", "html", "text")}
+        contact = None
+        if body.get("contact_id"):
+            contact = db.get_contact(int(body["contact_id"]))
+        if contact is None:
+            where, params = sender.segment_where(db, body.get("segment_id"))
+            row = db.one(f"SELECT * FROM contacts c WHERE {where} ORDER BY c.id LIMIT 1 OFFSET ?",
+                         [*params, max(int(body.get("offset") or 0), 0)])
+            contact = db.contact_dict(row) if row else {"id": 0, "email": "", "fields": {}}
+        out = sender.render_for(db, camp, contact)
+        out["contact"] = {"id": contact["id"], "email": contact.get("email", "")}
+        out["unknown_tags"] = merge.unknown_tags(db.field_keys(), camp["subject"], camp["html"], camp["text"])
+        return out
+
+    @app.post("/api/campaigns/{cid}/test")
+    def test_campaign(cid: int, body: dict = Body(...)):
+        r = db.one("SELECT * FROM campaigns WHERE id=?", (cid,))
+        if not r:
+            raise KeyError(cid)
+        to = (body.get("to") or "").strip()
+        if "@" not in to:
+            raise ValueError("Indica un indirizzo di prova")
+        pid = body.get("provider_id") or r["provider_id"]
+        if not pid:
+            raise ValueError("Scegli un fornitore")
+        res = sender.send_test(db, dict(r), pid, to, body.get("contact_id"))
+        return {"ok": res.ok, "message_id": res.message_id, "error": res.error}
+
+    @app.post("/api/campaigns/{cid}/start")
+    def start(cid: int, body: dict = Body(default={})):
+        r = db.one("SELECT status FROM campaigns WHERE id=?", (cid,))
+        if r and r["status"] == "draft" and body.get("confirm") != "INVIA":
+            raise ValueError("Per avviare l'invio scrivi INVIA")
+        stats = sender.start_campaign(db, cid)
+        worker.start()
+        return stats
+
+    @app.post("/api/campaigns/{cid}/pause")
+    def pause(cid: int):
+        db.x("UPDATE campaigns SET status='paused' WHERE id=? AND status='sending'", (cid,))
+        return get_campaign(cid)
+
+    @app.post("/api/campaigns/{cid}/cancel")
+    def cancel(cid: int):
+        db.x("UPDATE campaigns SET status='cancelled', finished_at=? WHERE id=? AND status IN ('sending','paused')",
+             (now(), cid))
+        db.x("UPDATE sends SET status='cancelled' WHERE campaign_id=? AND status='pending'", (cid,))
+        return get_campaign(cid)
+
+    @app.post("/api/campaigns/{cid}/retry_failed")
+    def retry_failed(cid: int):
+        db.x("UPDATE sends SET status='pending', attempts=0, error=NULL WHERE campaign_id=? AND status='failed'", (cid,))
+        db.x("UPDATE campaigns SET status='paused', finished_at=NULL WHERE id=? AND status='done'", (cid,))
+        return get_campaign(cid)
+
+    @app.get("/api/campaigns/{cid}/sends")
+    def list_sends(cid: int, status: str = "", page: int = 1, per_page: int = 100):
+        where, params = "campaign_id=?", [cid]
+        if status:
+            where += " AND status=?"
+            params.append(status)
+        rows = db.q(f"SELECT * FROM sends WHERE {where} ORDER BY id LIMIT ? OFFSET ?",
+                    [*params, per_page, (max(page, 1) - 1) * per_page])
+        total = db.one(f"SELECT COUNT(*) n FROM sends WHERE {where}", params)["n"]
+        return {"total": total, "sends": [dict(r) for r in rows]}
+
+    # ---- unsubscribe -----------------------------------------------------------------
+    def _unsub(token: str) -> HTMLResponse:
+        cid = sender.check_unsubscribe_token(db, token)
+        if cid is None:
+            return HTMLResponse(page("Link non valido", "Questo link di disiscrizione non è valido."), 404)
+        db.x("UPDATE contacts SET status='unsubscribed', updated_at=? WHERE id=? AND status NOT IN ('blacklisted')",
+             (now(), cid))
+        return HTMLResponse(page("Disiscrizione completata",
+                                 "Non riceverai più nostre email. / You have been unsubscribed."))
+
+    @app.get("/u/{token}", include_in_schema=False)
+    def unsub_get(token: str):
+        cid = sender.check_unsubscribe_token(db, token)
+        if cid is None:
+            return HTMLResponse(page("Link non valido", "Questo link di disiscrizione non è valido."), 404)
+        return HTMLResponse(page("Disiscrizione",
+                                 f'<form method="post"><p>Vuoi smettere di ricevere le nostre email? / '
+                                 f'Stop receiving our emails?</p><button>Conferma / Confirm</button></form>'))
+
+    @app.post("/u/{token}", include_in_schema=False)
+    def unsub_post(token: str):
+        return _unsub(token)
+
+    return app
+
+
+def page(title: str, body: str) -> str:
+    return (f"<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
+            f"<title>{title}</title><body style='font-family:system-ui;max-width:520px;margin:15vh auto;padding:0 20px'>"
+            f"<h1 style='font-size:22px'>{title}</h1>{body}</body>")
