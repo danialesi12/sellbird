@@ -128,6 +128,7 @@ function go(view, arg) {
   $$("#nav button").forEach((b) => b.classList.toggle("on", b.dataset.view === tab));
   $("#main").innerHTML = '<p class="muted">Caricamento…</p>';
   window.scrollTo(0, 0);
+  if (!views[view]) return location.reload(); // page and script out of step: load the new version
   guard(() => views[view](arg));
 }
 $$("#nav button").forEach((b) => (b.onclick = () => go(b.dataset.view)));

@@ -113,9 +113,18 @@ def create_app(db: DB | None = None, start_worker: bool = True) -> FastAPI:
         return JSONResponse({"error": f"Non trovato: {exc}"}, status_code=404)
 
     # ---- UI ------------------------------------------------------------------
+    def asset_version(name: str) -> str:
+        return hashlib.sha256((STATIC / name).read_bytes()).hexdigest()[:10]
+
+    NO_CACHE = {"Cache-Control": "no-cache"}
+
     @app.get("/", include_in_schema=False)
     def index():
-        return FileResponse(STATIC / "index.html")
+        # versioned asset URLs: a new release never runs with an old cached script
+        html = (STATIC / "index.html").read_text()
+        for name in ("app.js", "app.css"):
+            html = html.replace(f"/static/{name}", f"/static/{name}?v={asset_version(name)}")
+        return HTMLResponse(html, headers=NO_CACHE)
 
     @app.get("/manifest.webmanifest", include_in_schema=False)
     def manifest():
@@ -131,7 +140,7 @@ def create_app(db: DB | None = None, start_worker: bool = True) -> FastAPI:
         path = (STATIC / name).resolve()
         if path.parent != STATIC.resolve() or not path.is_file():
             raise HTTPException(404)
-        return FileResponse(path)
+        return FileResponse(path, headers=NO_CACHE)
 
     # ---- meta / settings -----------------------------------------------------
     @app.get("/api/meta")
