@@ -171,9 +171,10 @@ def setup_campaign(db, segment_rules=None, daily_limit=0):
     if segment_rules:
         sid = db.x("INSERT INTO segments(name,rules,created_at,updated_at) VALUES('S',?,'n','n')",
                    (json.dumps(segment_rules),))
-    cid = db.x("INSERT INTO campaigns(name,segment_id,provider_id,subject,html,created_at) "
+    targets = [{"type": "segment", "id": sid}] if sid else [{"type": "all"}]
+    cid = db.x("INSERT INTO campaigns(name,targets,provider_id,subject,html,created_at) "
                "VALUES('C',?,?,'Ciao {{FNAME|amico}}','<p>{{#if BENEFICIO}}{{BENEFICIO}}{{/if}}</p>','now')",
-               (sid, pid))
+               (json.dumps(targets), pid))
     return cid
 
 
@@ -254,11 +255,11 @@ def test_api_flow(client, db):
     client.put(f"/api/providers/{prov['id']}", json={**prov, "config": prov["config"]})
     stored = json.loads(db.one("SELECT config FROM providers WHERE id=?", (prov["id"],))["config"])
     assert stored["api_key"] == "msp_secret_value"
-    camp = client.post("/api/campaigns", json={"name": "C", "segment_id": seg["id"], "provider_id": prov["id"],
+    camp = client.post("/api/campaigns", json={"name": "C", "targets": [{"type": "segment", "id": seg["id"]}], "provider_id": prov["id"],
                                                "subject": "Ciao {{FNAME}}", "html": "<p>x</p>"}).json()
     assert camp["audience"] == 1
     pv = client.post("/api/preview", json={"subject": "Ciao {{FNAME}}", "html": "<p>{{FNAME}}</p>",
-                                           "segment_id": seg["id"]}).json()
+                                           "targets": [{"type": "segment", "id": seg["id"]}]}).json()
     assert pv["subject"] == "Ciao Anna"
     assert client.post(f"/api/campaigns/{camp['id']}/start", json={}).status_code == 400  # needs INVIA
     assert client.post(f"/api/campaigns/{camp['id']}/start", json={"confirm": "INVIA"}).json()["total"] == 1
@@ -302,3 +303,98 @@ def test_login_lockout(db, monkeypatch):
     for _ in range(10):
         c.post("/login", data={"password": "x"})
     assert c.post("/login", data={"password": "pw"}).status_code == 429
+
+
+# ---- groups
+def test_groups_membership_and_segments(db):
+    g = db.create_group("Clienti")
+    with pytest.raises(ValueError):
+        db.create_group("clienti")  # names are unique, case-insensitive
+    anna = db.one("SELECT id FROM contacts WHERE email='anna@example.com'")["id"]
+    bob = db.one("SELECT id FROM contacts WHERE email='bob@example.org'")["id"]
+    assert db.add_to_group(g["id"], "SELECT id FROM contacts WHERE id IN (?,?)", [anna, bob]) == 2
+    assert db.add_to_group(g["id"], "SELECT id FROM contacts WHERE id IN (?)", [anna]) == 0  # no duplicates
+    assert db.group(g["id"])["total"] == 2
+    rules = {"match": "all", "rules": [{"field": segments.GROUP_KEY, "op": "eq", "value": str(g["id"])}]}
+    assert where(db, rules) == ["anna@example.com", "bob@example.org"]
+    rules["rules"][0]["op"] = "neq"
+    assert where(db, rules) == ["carla@example.net", "dan@example.com"]
+    db.set_contact_groups(anna, [])
+    assert db.contact_groups(anna) == []
+    db.delete_contact(bob)
+    assert db.group(g["id"])["total"] == 0
+
+
+def test_import_into_group_and_campaign_audience(client, db):
+    r = client.post("/api/contacts/import?group_name=Fiera",
+                    content=b"EMAIL,FNAME\nnew1@example.com,Uno\nanna@example.com,Anna\n").json()
+    assert r["created"] == 1 and r["updated"] == 1
+    g = next(x for x in client.get("/api/groups").json() if x["name"] == "Fiera")
+    assert g["total"] == 2
+    assert client.get("/api/contacts", params={"group_id": g["id"]}).json()["total"] == 2
+    # add everyone from Italy, then remove one by id
+    it = {"match": "all", "rules": [{"field": "PAESE", "op": "eq", "value": "Italy"}]}
+    assert client.post(f"/api/groups/{g['id']}/add", json={"rules": it}).json()["added"] == 1  # carla
+    carla = db.one("SELECT id FROM contacts WHERE email='carla@example.net'")["id"]
+    assert client.post(f"/api/groups/{g['id']}/remove", json={"contact_ids": [carla]}).json()["removed"] == 1
+    pid = db.x("INSERT INTO providers(name,type,config,from_email,created_at) VALUES('P','resend','{}','a@example.com','n')")
+    camp = client.post("/api/campaigns", json={"name": "C", "targets": [{"type": "group", "id": g["id"]}], "provider_id": pid,
+                                               "subject": "s", "html": "x"}).json()
+    assert camp["audience"] == 2
+    assert client.post(f"/api/campaigns/{camp['id']}/start", json={"confirm": "INVIA"}).json()["total"] == 2
+    assert client.delete(f"/api/groups/{g['id']}").status_code == 400  # used by a sending campaign
+
+
+def test_migration_adds_group_column(tmp_path):
+    import sqlite3
+    path = tmp_path / "old.db"
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE campaigns (id INTEGER PRIMARY KEY, name TEXT NOT NULL, segment_id INTEGER, "
+                "provider_id INTEGER, subject TEXT NOT NULL DEFAULT '', html TEXT NOT NULL DEFAULT '', "
+                "text TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'draft', last_error TEXT, "
+                "created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT)")
+    con.execute("INSERT INTO campaigns(name, segment_id, created_at) VALUES('old', 7, 'n')")
+    con.execute("INSERT INTO campaigns(name, created_at) VALUES('all', 'n')")
+    con.commit(); con.close()
+    d = DB(path)
+    assert "group_id" in {r["name"] for r in d.q("PRAGMA table_info(campaigns)")}
+    assert [json.loads(r["targets"]) for r in d.q("SELECT targets FROM campaigns ORDER BY id")] == \
+        [[{"type": "segment", "id": 7}], [{"type": "all"}]]
+
+
+def test_group_columns(client, db):
+    r = client.post("/api/contacts/import?group_name=Scuole",
+                    content=b"EMAIL,SCUOLA,CLASSI\ns1@example.com,Liceo,12\n").json()
+    g = next(x for x in client.get("/api/groups").json() if x["name"] == "Scuole")
+    assert g["fields"] == ["SCUOLA", "CLASSI"]
+    out = client.put(f"/api/groups/{g['id']}/fields", json={"fields": ["CLASSI", "REFERENTE"], "create": ["referente"]})
+    assert out.json()["fields"] == ["CLASSI", "REFERENTE"]
+    assert "REFERENTE" in db.field_keys()
+    client.delete("/api/fields/CLASSI")
+    assert db.group_field_keys(g["id"]) == ["REFERENTE"]
+
+
+def test_segment_is_subgroup_and_campaign_mixes_targets(client, db):
+    client.post("/api/contacts/import?group_name=A", content=b"EMAIL,CITTA\na1@example.com,Roma\na2@example.com,Milano\n")
+    client.post("/api/contacts/import?group_name=B", content=b"EMAIL,CITTA\nb1@example.com,Roma\nb2@example.com,Napoli\n"
+                                                         b"a1@example.com,Roma\n")
+    gs = {g["name"]: g["id"] for g in client.get("/api/groups").json()}
+    roma = {"match": "all", "rules": [{"field": "CITTA", "op": "eq", "value": "Roma"}]}
+    # a segment only sees its own list
+    pv = client.post("/api/segments/preview", json={"rules": roma, "group_id": gs["B"]}).json()
+    assert pv["total"] == 2  # b1, a1 (also in B)
+    seg = client.post("/api/segments", json={"name": "Roma in B", "rules": roma, "group_id": gs["B"]}).json()
+    assert seg["group_name"] == "B" and seg["total"] == 2
+    # whole list A + segment of list B: a1, a2, b1 (a1 once)
+    targets = [{"type": "group", "id": gs["A"]}, {"type": "segment", "id": seg["id"]}]
+    assert client.post("/api/audience", json={"targets": targets}).json()["count"] == 3
+    pid = db.x("INSERT INTO providers(name,type,config,from_email,created_at) VALUES('P','resend','{}','a@example.com','n')")
+    camp = client.post("/api/campaigns", json={"name": "Mix", "targets": targets, "provider_id": pid,
+                                               "subject": "s", "html": "x"}).json()
+    assert camp["targets"] == targets and camp["audience"] == 3
+    empty = client.post("/api/campaigns", json={"name": "E", "provider_id": pid, "subject": "s", "html": "x"}).json()
+    assert client.post(f"/api/campaigns/{empty['id']}/start", json={"confirm": "INVIA"}).status_code == 400
+    # deleting list B drops its segment and removes both from draft targets
+    client.delete(f"/api/groups/{gs['B']}")
+    assert client.get(f"/api/campaigns/{camp['id']}").json()["targets"] == [{"type": "group", "id": gs["A"]}]
+    assert not client.get("/api/segments").json()

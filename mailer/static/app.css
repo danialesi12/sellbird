@@ -94,3 +94,12 @@ body.login{padding:0;min-height:100vh;display:flex;align-items:center;justify-co
 .login-box label{text-align:left}
 .login-box button{margin-top:14px;width:100%}
 .login-box .err{margin:10px 0 0}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}
+.chips:empty{display:none}
+.chip{display:inline-flex;align-items:center;gap:2px;background:#e3ebff;color:var(--acc);border-radius:99px;padding:2px 2px 2px 12px;font-size:14px;font-weight:600}
+.chip button{min-height:28px;width:28px;padding:0;border:0;background:none;color:inherit;border-radius:99px}
+.checks label{display:flex;gap:10px;align-items:center;padding:9px 2px;border-bottom:1px dashed var(--line);cursor:pointer}
+.checks input{width:20px;height:20px}
+.checks code{margin-left:auto}
+.actions.two{display:grid;grid-template-columns:1fr 1fr}
+.actions.two .primary{margin-left:0}

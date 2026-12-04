@@ -182,6 +182,10 @@ def create_app(db: DB | None = None, start_worker: bool = True) -> FastAPI:
 
     @app.get("/api/fields/{key}/values")
     def field_values(key: str, limit: int = 50):
+        if key == segments.GROUP_KEY:
+            gs = db.groups()
+            return {"values": [{"value": str(g["id"]), "label": g["name"], "count": g["total"]} for g in gs],
+                    "distinct": len(gs)}
         if key not in db.field_keys():
             raise KeyError(key)
         expr, p = segments.field_expr(key)
@@ -191,7 +195,11 @@ def create_app(db: DB | None = None, start_worker: bool = True) -> FastAPI:
         return {"values": [{"value": r["v"], "count": r["n"]} for r in rows], "distinct": distinct}
 
     # ---- contacts --------------------------------------------------------------
-    def where_for(rules, segment_id, q: str = "", include_suppressed: bool = True):
+    def where_for(rules, segment_id, q: str = "", include_suppressed: bool = True, group_id=None):
+        if group_id:
+            where, params = where_for(rules, segment_id, q, include_suppressed)
+            return (f"({where}) AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.contact_id = c.id "
+                    f"AND gm.group_id = ?)", [*params, int(group_id)])
         if rules:
             rules = json.loads(rules) if isinstance(rules, str) else rules
             where, params = segments.to_sql(rules, db.field_keys())
@@ -210,8 +218,8 @@ def create_app(db: DB | None = None, start_worker: bool = True) -> FastAPI:
 
     @app.get("/api/contacts")
     def list_contacts(rules: str = "", segment_id: int = 0, q: str = "", page: int = 1, per_page: int = 50,
-                      sort: str = "id", desc: bool = False):
-        where, params = where_for(rules, segment_id, q)
+                      sort: str = "id", desc: bool = False, group_id: int = 0):
+        where, params = where_for(rules, segment_id, q, group_id=group_id)
         per_page = max(1, min(per_page, 500))
         if sort in ("id", "email", "status", "created_at"):
             order = f"c.{sort}"
@@ -233,25 +241,29 @@ def create_app(db: DB | None = None, start_worker: bool = True) -> FastAPI:
         if db.one("SELECT id FROM contacts WHERE email=?", (email,)):
             raise ValueError(f"Esiste già un contatto con email {email}")
         cid, _ = db.upsert_contact(values)
+        if isinstance(body.get("groups"), list):
+            db.set_contact_groups(cid, body["groups"])
         return db.get_contact(cid)
 
     @app.get("/api/contacts/export")
-    def export(rules: str = "", segment_id: int = 0, q: str = ""):
-        where, params = where_for(rules, segment_id, q)
+    def export(rules: str = "", segment_id: int = 0, q: str = "", group_id: int = 0):
+        where, params = where_for(rules, segment_id, q, group_id=group_id)
         return Response(db.export_csv(where, params), media_type="text/csv",
                         headers={"Content-Disposition": 'attachment; filename="contatti.csv"'})
 
     @app.post("/api/contacts/import")
-    async def import_contacts(request: Request, create_fields: bool = True, overwrite: bool = True):
+    async def import_contacts(request: Request, create_fields: bool = True, overwrite: bool = True,
+                              group_id: int = 0, group_name: str = ""):
         raw = await request.body()
         if raw[:2] == b"\x1f\x8b":
             raw = gzip.decompress(raw)
         text = raw.decode("utf-8-sig", errors="replace")
-        return db.import_csv(text, create_fields=create_fields, overwrite=overwrite)
+        gid = group_id or (db.get_or_create_group(group_name) if group_name.strip() else None)
+        return db.import_csv(text, create_fields=create_fields, overwrite=overwrite, group_id=gid)
 
     @app.post("/api/contacts/bulk_set")
     def bulk_set(body: dict = Body(...)):
-        where, params = where_for(body.get("rules"), body.get("segment_id"), body.get("q", ""))
+        where, params = where_for(body.get("rules"), body.get("segment_id"), body.get("q", ""), group_id=body.get("group_id"))
         n = db.bulk_set(f"SELECT c.id FROM contacts c WHERE {where}", params, body["field"], str(body.get("value", "")))
         return {"updated": n}
 
@@ -259,11 +271,12 @@ def create_app(db: DB | None = None, start_worker: bool = True) -> FastAPI:
     def bulk_delete(body: dict = Body(...)):
         if body.get("confirm") != "ELIMINA":
             raise ValueError("Conferma scrivendo ELIMINA")
-        where, params = where_for(body.get("rules"), body.get("segment_id"), body.get("q", ""))
+        where, params = where_for(body.get("rules"), body.get("segment_id"), body.get("q", ""), group_id=body.get("group_id"))
         with db.lock:
             cur = db.conn.execute(f"DELETE FROM contacts WHERE id IN (SELECT c.id FROM contacts c WHERE {where})",
                                   params)
             db.conn.commit()
+        db.drop_orphan_members()
         return {"deleted": cur.rowcount}
 
     @app.get("/api/contacts/{cid}")
@@ -271,40 +284,109 @@ def create_app(db: DB | None = None, start_worker: bool = True) -> FastAPI:
         c = db.get_contact(cid)
         if not c:
             raise KeyError(cid)
+        c["groups"] = db.contact_groups(cid)
         return c
 
     @app.patch("/api/contacts/{cid}")
     def patch_contact(cid: int, body: dict = Body(...)):
-        return db.update_contact(cid, body.get("fields", body))
+        c = db.update_contact(cid, body.get("fields", body))
+        if isinstance(body.get("groups"), list):
+            db.set_contact_groups(cid, body["groups"])
+        return c
 
     @app.delete("/api/contacts/{cid}")
     def delete_contact(cid: int):
         db.delete_contact(cid)
         return {"ok": True}
 
+    # ---- groups ------------------------------------------------------------------
+    @app.get("/api/groups")
+    def list_groups():
+        return db.groups()
+
+    @app.post("/api/groups")
+    def create_group(body: dict = Body(...)):
+        return db.create_group(body.get("name", ""))
+
+    @app.put("/api/groups/{gid}")
+    def rename_group(gid: int, body: dict = Body(...)):
+        return db.rename_group(gid, body.get("name", ""))
+
+    @app.delete("/api/groups/{gid}")
+    def delete_group(gid: int):
+        seg_ids = {r["id"] for r in db.q("SELECT id FROM segments WHERE group_id=?", (gid,))}
+        for r in db.q("SELECT targets FROM campaigns WHERE status IN ('sending','paused')"):
+            for t in json.loads(r["targets"] or "[]"):
+                if (t.get("type") == "group" and t.get("id") == gid) or \
+                        (t.get("type") == "segment" and t.get("id") in seg_ids):
+                    raise ValueError("La lista è usata da una campagna in invio o in pausa")
+        db.delete_group(gid)
+        return {"ok": True}
+
+    @app.put("/api/groups/{gid}/fields")
+    def set_group_fields(gid: int, body: dict = Body(...)):
+        """Columns of a group. New keys in `create` are created as fields first."""
+        for k in body.get("create") or []:
+            if k and k.upper() not in db.field_keys():
+                db.add_field(k)
+        keys = [str(k).upper() for k in body.get("fields") or []]
+        return {"fields": db.set_group_fields(gid, keys)}
+
+    @app.post("/api/groups/{gid}/add")
+    def add_to_group(gid: int, body: dict = Body(...)):
+        """Add contacts: explicit ids, or everyone matching rules / segment / search."""
+        if body.get("contact_ids"):
+            ids = [int(i) for i in body["contact_ids"]]
+            n = db.add_to_group(gid, "SELECT id FROM contacts WHERE id IN (%s)" % ",".join("?" * len(ids)), ids)
+        else:
+            where, params = where_for(body.get("rules"), body.get("segment_id"), body.get("q", ""), group_id=body.get("from_group_id"))
+            n = db.add_to_group(gid, f"SELECT c.id AS id FROM contacts c WHERE {where}", params)
+        return {"added": n, "group": db.group(gid)}
+
+    @app.post("/api/groups/{gid}/remove")
+    def remove_from_group(gid: int, body: dict = Body(...)):
+        if body.get("contact_ids"):
+            ids = [int(i) for i in body["contact_ids"]]
+            n = db.remove_from_group(gid, ",".join("?" * len(ids)), ids)
+        else:
+            where, params = where_for(body.get("rules"), body.get("segment_id"), body.get("q", ""), group_id=body.get("from_group_id"))
+            n = db.remove_from_group(gid, f"SELECT c.id FROM contacts c WHERE {where}", params)
+        return {"removed": n, "group": db.group(gid)}
+
     # ---- segments ----------------------------------------------------------------
     def seg_out(r):
         rules = json.loads(r["rules"])
         labels = {f["key"]: f["label"] for f in db.fields()}
+        gname = None
+        if r["group_id"]:
+            g = db.one("SELECT name FROM groups WHERE id=?", (r["group_id"],))
+            gname = g["name"] if g else None
         try:
-            where, params = segments.to_sql(rules, db.field_keys())
+            where, params = sender.segment_where(db, r["id"])
             marks = ",".join("?" * len(SUPPRESSED_STATUSES))
             row = db.one(f"SELECT COUNT(*) total, COALESCE(SUM(c.status NOT IN ({marks})),0) sendable "
                          f"FROM contacts c WHERE {where}", [*SUPPRESSED_STATUSES, *params])
             total, count, error = row["total"], row["sendable"], ""
         except ValueError as e:
             count, total, error = 0, 0, str(e)
-        return {"id": r["id"], "name": r["name"], "rules": rules, "description": segments.describe(rules, labels),
+        return {"id": r["id"], "name": r["name"], "rules": rules, "group_id": r["group_id"], "group_name": gname, "description": segments.describe(rules, labels, {g["id"]: g["name"] for g in db.q("SELECT id, name FROM groups")}),
                 "sendable": count, "total": total, "error": error, "updated_at": r["updated_at"]}
 
     @app.get("/api/segments")
     def list_segments():
         return [seg_out(r) for r in db.q("SELECT * FROM segments ORDER BY name")]
 
+    def seg_where(body: dict) -> tuple[str, list]:
+        """Rules being edited, limited to the segment's list."""
+        where, params = segments.to_sql(body.get("rules") or {}, db.field_keys())
+        if body.get("group_id"):
+            gw, gp = sender.group_where(db, body["group_id"])
+            where, params = f"({gw}) AND ({where})", [*gp, *params]
+        return where, params
+
     @app.post("/api/segments/preview")
     def preview_segment(body: dict = Body(...)):
-        rules = body.get("rules") or {}
-        where, params = segments.to_sql(rules, db.field_keys())
+        where, params = seg_where(body)
         total = db.one(f"SELECT COUNT(*) n FROM contacts c WHERE {where}", params)["n"]
         marks = ",".join("?" * len(SUPPRESSED_STATUSES))
         sendable = db.one(f"SELECT COUNT(*) n FROM contacts c WHERE ({where}) AND c.status NOT IN ({marks})",
@@ -318,9 +400,9 @@ def create_app(db: DB | None = None, start_worker: bool = True) -> FastAPI:
         if not name:
             raise ValueError("Dai un nome al segmento")
         rules = body.get("rules") or {"match": "all", "rules": []}
-        segments.to_sql(rules, db.field_keys())  # validate
-        sid = db.x("INSERT INTO segments(name, rules, created_at, updated_at) VALUES(?,?,?,?)",
-                   (name, json.dumps(rules, ensure_ascii=False), now(), now()))
+        seg_where({**body, "rules": rules})  # validate (rules and list)
+        sid = db.x("INSERT INTO segments(name, rules, group_id, created_at, updated_at) VALUES(?,?,?,?,?)",
+                   (name, json.dumps(rules, ensure_ascii=False), body.get("group_id") or None, now(), now()))
         return seg_out(db.one("SELECT * FROM segments WHERE id=?", (sid,)))
 
     @app.put("/api/segments/{sid}")
@@ -328,13 +410,17 @@ def create_app(db: DB | None = None, start_worker: bool = True) -> FastAPI:
         if not db.one("SELECT id FROM segments WHERE id=?", (sid,)):
             raise KeyError(sid)
         rules = body.get("rules") or {"match": "all", "rules": []}
-        segments.to_sql(rules, db.field_keys())
-        db.x("UPDATE segments SET name=?, rules=?, updated_at=? WHERE id=?",
-             ((body.get("name") or "").strip() or "Segmento", json.dumps(rules, ensure_ascii=False), now(), sid))
+        seg_where({**body, "rules": rules})
+        db.x("UPDATE segments SET name=?, rules=?, group_id=?, updated_at=? WHERE id=?",
+             ((body.get("name") or "").strip() or "Segmento", json.dumps(rules, ensure_ascii=False),
+              body.get("group_id") or None, now(), sid))
         return seg_out(db.one("SELECT * FROM segments WHERE id=?", (sid,)))
 
     @app.delete("/api/segments/{sid}")
     def delete_segment(sid: int):
+        for r in db.q("SELECT targets FROM campaigns WHERE status IN ('sending','paused')"):
+            if any(t.get("type") == "segment" and t.get("id") == sid for t in json.loads(r["targets"] or "[]")):
+                raise ValueError("Il segmento è usato da una campagna in invio o in pausa")
         db.x("DELETE FROM segments WHERE id=?", (sid,))
         return {"ok": True}
 
@@ -424,13 +510,32 @@ def create_app(db: DB | None = None, start_worker: bool = True) -> FastAPI:
         d = dict(r)
         d["stats"] = sender.campaign_stats(db, d["id"])
         d["unknown_tags"] = merge.unknown_tags(db.field_keys(), d["subject"], d["html"], d["text"])
+        d["targets"] = sender.campaign_targets(r)
         try:
-            d["audience"] = sender.audience_count(db, d["segment_id"]) if d["status"] == "draft" else d["stats"]["total"]
+            d["audience"] = sender.audience_count(db, d["targets"]) if d["status"] == "draft" \
+                else d["stats"]["total"]
         except ValueError:
             d["audience"] = 0
         return d
 
-    CAMPAIGN_FIELDS = ("name", "segment_id", "provider_id", "subject", "html", "text")
+    CAMPAIGN_FIELDS = ("name", "provider_id", "subject", "html", "text")
+
+    def clean_targets(raw) -> str:
+        out = []
+        for t in raw or []:
+            kind = t.get("type")
+            if kind not in ("all", "group", "segment"):
+                raise ValueError("Destinatario non valido")
+            item = {"type": kind} if kind == "all" else {"type": kind, "id": int(t.get("id"))}
+            if item not in out:
+                out.append(item)
+        sender.targets_where(db, out)  # every list/segment must exist
+        return json.dumps(out)
+
+    @app.post("/api/audience")
+    def audience(body: dict = Body(...)):
+        """How many contacts a set of targets reaches (each counted once)."""
+        return {"count": sender.audience_count(db, body.get("targets") or [])}
 
     @app.get("/api/campaigns")
     def list_campaigns():
@@ -446,9 +551,12 @@ def create_app(db: DB | None = None, start_worker: bool = True) -> FastAPI:
     @app.post("/api/campaigns")
     def create_campaign(body: dict = Body(...)):
         v = {k: body.get(k) for k in CAMPAIGN_FIELDS}
-        cid = db.x("INSERT INTO campaigns(name,segment_id,provider_id,subject,html,text,created_at) "
+        targets = body.get("targets")
+        targets = clean_targets(json.loads(targets) if isinstance(targets, str) else targets)
+        cid = db.x("INSERT INTO campaigns(name,targets,provider_id,subject,html,text,created_at) "
                    "VALUES(?,?,?,?,?,?,?)",
-                   ((v["name"] or "Nuova campagna").strip(), v["segment_id"] or None, v["provider_id"] or None,
+                   ((v["name"] or "Nuova campagna").strip(), targets,
+                    v["provider_id"] or None,
                     v["subject"] or "", v["html"] or "", v["text"] or "", now()))
         return get_campaign(cid)
 
@@ -464,8 +572,9 @@ def create_app(db: DB | None = None, start_worker: bool = True) -> FastAPI:
                 return get_campaign(cid)
             raise ValueError("Una campagna avviata non si può modificare (in pausa puoi cambiare il fornitore)")
         v = {k: body.get(k, r[k]) for k in CAMPAIGN_FIELDS}
-        db.x("UPDATE campaigns SET name=?,segment_id=?,provider_id=?,subject=?,html=?,text=? WHERE id=?",
-             (v["name"], v["segment_id"] or None, v["provider_id"] or None, v["subject"] or "", v["html"] or "",
+        targets = clean_targets(body["targets"]) if "targets" in body else r["targets"]
+        db.x("UPDATE campaigns SET name=?,targets=?,provider_id=?,subject=?,html=?,text=? WHERE id=?",
+             (v["name"], targets, v["provider_id"] or None, v["subject"] or "", v["html"] or "",
               v["text"] or "", cid))
         return get_campaign(cid)
 
@@ -493,7 +602,7 @@ def create_app(db: DB | None = None, start_worker: bool = True) -> FastAPI:
         if body.get("contact_id"):
             contact = db.get_contact(int(body["contact_id"]))
         if contact is None:
-            where, params = sender.segment_where(db, body.get("segment_id"))
+            where, params = sender.targets_where(db, body.get("targets") or [{"type": "all"}])
             row = db.one(f"SELECT * FROM contacts c WHERE {where} ORDER BY c.id LIMIT 1 OFFSET ?",
                          [*params, max(int(body.get("offset") or 0), 0)])
             contact = db.contact_dict(row) if row else {"id": 0, "email": "", "fields": {}}

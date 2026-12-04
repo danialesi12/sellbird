@@ -91,6 +91,24 @@ CREATE TABLE IF NOT EXISTS sends (
     UNIQUE(campaign_id, contact_id)
 );
 CREATE INDEX IF NOT EXISTS idx_sends_campaign ON sends(campaign_id, status);
+CREATE TABLE IF NOT EXISTS groups (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS group_members (
+    group_id INTEGER NOT NULL,
+    contact_id INTEGER NOT NULL,
+    added_at TEXT NOT NULL,
+    PRIMARY KEY (group_id, contact_id)
+);
+CREATE INDEX IF NOT EXISTS idx_group_members_contact ON group_members(contact_id);
+CREATE TABLE IF NOT EXISTS group_fields (
+    group_id INTEGER NOT NULL,
+    field_key TEXT NOT NULL,
+    position INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (group_id, field_key)
+);
 """
 
 
@@ -116,9 +134,32 @@ class DB:
         self.conn.create_function("regexp", 2, _regexp, deterministic=True)
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
+        self._migrate()
         self._ensure_core_fields()
         if not self.get_setting("secret"):
             self.set_setting("secret", secrets.token_hex(32))
+
+    def _migrate(self) -> None:
+        """Columns added after the first release (databases already in use)."""
+        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(campaigns)")}
+        if "group_id" not in cols:
+            self.conn.execute("ALTER TABLE campaigns ADD COLUMN group_id INTEGER")
+        if "targets" not in cols:
+            # a campaign goes to any mix of whole lists and segments: [{"type": "group"|"segment"|"all", "id": n}]
+            self.conn.execute("ALTER TABLE campaigns ADD COLUMN targets TEXT NOT NULL DEFAULT '[]'")
+            for r in self.conn.execute("SELECT id, segment_id, group_id FROM campaigns").fetchall():
+                t = []
+                if r["group_id"]:
+                    t.append({"type": "group", "id": r["group_id"]})
+                if r["segment_id"]:
+                    t.append({"type": "segment", "id": r["segment_id"]})
+                self.conn.execute("UPDATE campaigns SET targets=? WHERE id=?",
+                                  (json.dumps(t or [{"type": "all"}]), r["id"]))
+        scols = {r["name"] for r in self.conn.execute("PRAGMA table_info(segments)")}
+        if "group_id" not in scols:
+            # a segment is a subgroup of one list (NULL: filters the whole database)
+            self.conn.execute("ALTER TABLE segments ADD COLUMN group_id INTEGER")
+        self.conn.commit()
 
     # ---- helpers -------------------------------------------------------
     def q(self, sql: str, params=()) -> list[sqlite3.Row]:
@@ -182,6 +223,7 @@ class DB:
         if key in CORE_FIELDS:
             raise ValueError("EMAIL e STATUS non si possono eliminare")
         self.x("DELETE FROM fields WHERE key=?", (key,))
+        self.x("DELETE FROM group_fields WHERE field_key=?", (key,))
         if purge_values:
             self.x("UPDATE contacts SET data=json_remove(data, ?) WHERE json_type(data, ?) IS NOT NULL",
                    (json_path(key), json_path(key)))
@@ -255,6 +297,7 @@ class DB:
 
     def delete_contact(self, cid: int) -> None:
         self.x("DELETE FROM contacts WHERE id=?", (cid,))
+        self.x("DELETE FROM group_members WHERE contact_id=?", (cid,))
 
     def bulk_set(self, ids_sql: str, params: list, key: str, value: str) -> int:
         """Set one field on every contact matched by a contact-id subquery."""
@@ -273,9 +316,122 @@ class DB:
             self.conn.commit()
             return cur.rowcount
 
+    # ---- groups ------------------------------------------------------------
+    # A group is a fixed list the user fills by hand; a segment is a filter.
+    def groups(self) -> list[dict]:
+        marks = ",".join("?" * len(SUPPRESSED_STATUSES))
+        rows = self.q(f"""SELECT g.id, g.name, g.created_at, COUNT(c.id) AS total,
+                          COALESCE(SUM(c.status NOT IN ({marks})), 0) AS sendable
+                          FROM groups g LEFT JOIN group_members m ON m.group_id = g.id
+                          LEFT JOIN contacts c ON c.id = m.contact_id
+                          GROUP BY g.id ORDER BY g.name""", SUPPRESSED_STATUSES)
+        cols: dict[int, list[str]] = {}
+        for r in self.q("SELECT group_id, field_key FROM group_fields ORDER BY position, field_key"):
+            cols.setdefault(r["group_id"], []).append(r["field_key"])
+        return [{**dict(r), "fields": cols.get(r["id"], [])} for r in rows]
+
+    # Each group has its own columns: the fields shown and offered for its contacts.
+    def group_field_keys(self, gid: int) -> list[str]:
+        return [r["field_key"] for r in self.q("SELECT field_key FROM group_fields WHERE group_id=? "
+                                                "ORDER BY position, field_key", (gid,))]
+
+    def set_group_fields(self, gid: int, keys: list[str]) -> list[str]:
+        self.group(gid)
+        known = self.field_keys() - CORE_FIELDS
+        unknown = [k for k in keys if k not in known and k not in CORE_FIELDS]
+        if unknown:
+            raise ValueError(f"Campi inesistenti: {', '.join(unknown)}")
+        with self.lock:
+            self.conn.execute("DELETE FROM group_fields WHERE group_id=?", (gid,))
+            for pos, k in enumerate(k for k in dict.fromkeys(keys) if k in known):
+                self.conn.execute("INSERT INTO group_fields(group_id, field_key, position) VALUES(?,?,?)",
+                                  (gid, k, pos))
+            self.conn.commit()
+        return self.group_field_keys(gid)
+
+    def add_group_fields(self, gid: int, keys) -> None:
+        current = self.group_field_keys(gid)
+        new = [k for k in keys if k not in current and k not in CORE_FIELDS]
+        if new:
+            self.set_group_fields(gid, current + new)
+
+    def group(self, gid: int) -> dict:
+        for g in self.groups():
+            if g["id"] == gid:
+                return g
+        raise KeyError(gid)
+
+    def create_group(self, name: str) -> dict:
+        name = (name or "").strip()
+        if not name:
+            raise ValueError("Dai un nome al gruppo")
+        if self.one("SELECT id FROM groups WHERE name=?", (name,)):
+            raise ValueError(f"Esiste già un gruppo «{name}»")
+        gid = self.x("INSERT INTO groups(name, created_at) VALUES(?,?)", (name, now()))
+        return self.group(gid)
+
+    def get_or_create_group(self, name: str) -> int:
+        row = self.one("SELECT id FROM groups WHERE name=?", ((name or "").strip(),))
+        return row["id"] if row else self.create_group(name)["id"]
+
+    def rename_group(self, gid: int, name: str) -> dict:
+        name = (name or "").strip()
+        if not name:
+            raise ValueError("Dai un nome al gruppo")
+        other = self.one("SELECT id FROM groups WHERE name=? AND id<>?", (name, gid))
+        if other:
+            raise ValueError(f"Esiste già un gruppo «{name}»")
+        self.x("UPDATE groups SET name=? WHERE id=?", (name, gid))
+        return self.group(gid)
+
+    def delete_group(self, gid: int) -> None:
+        with self.lock:
+            self.conn.execute("DELETE FROM group_members WHERE group_id=?", (gid,))
+            self.conn.execute("DELETE FROM group_fields WHERE group_id=?", (gid,))
+            self.conn.execute("DELETE FROM groups WHERE id=?", (gid,))
+            seg_ids = [r["id"] for r in self.conn.execute("SELECT id FROM segments WHERE group_id=?", (gid,))]
+            self.conn.execute("DELETE FROM segments WHERE group_id=?", (gid,))
+            gone = {("group", gid), *(("segment", sid) for sid in seg_ids)}
+            for r in self.conn.execute("SELECT id, targets FROM campaigns WHERE status='draft'").fetchall():
+                t = json.loads(r["targets"] or "[]")
+                keep = [x for x in t if (x.get("type"), x.get("id")) not in gone]
+                if keep != t:
+                    self.conn.execute("UPDATE campaigns SET targets=? WHERE id=?", (json.dumps(keep), r["id"]))
+            self.conn.commit()
+
+    def add_to_group(self, gid: int, ids_sql: str, params: list) -> int:
+        self.group(gid)
+        with self.lock:
+            cur = self.conn.execute(f"INSERT OR IGNORE INTO group_members(group_id, contact_id, added_at) "
+                                    f"SELECT ?, id, ? FROM ({ids_sql})", [gid, now(), *params])
+            self.conn.commit()
+            return cur.rowcount
+
+    def remove_from_group(self, gid: int, ids_sql: str, params: list) -> int:
+        with self.lock:
+            cur = self.conn.execute(f"DELETE FROM group_members WHERE group_id=? AND contact_id IN ({ids_sql})",
+                                    [gid, *params])
+            self.conn.commit()
+            return cur.rowcount
+
+    def contact_groups(self, cid: int) -> list[int]:
+        return [r["group_id"] for r in self.q("SELECT group_id FROM group_members WHERE contact_id=?", (cid,))]
+
+    def set_contact_groups(self, cid: int, group_ids: list[int]) -> None:
+        valid = {g["id"] for g in self.q("SELECT id FROM groups")}
+        with self.lock:
+            self.conn.execute("DELETE FROM group_members WHERE contact_id=?", (cid,))
+            for gid in {int(g) for g in group_ids} & valid:
+                self.conn.execute("INSERT INTO group_members(group_id, contact_id, added_at) VALUES(?,?,?)",
+                                  (gid, cid, now()))
+            self.conn.commit()
+
+    def drop_orphan_members(self) -> None:
+        self.x("DELETE FROM group_members WHERE contact_id NOT IN (SELECT id FROM contacts)")
+
     # ---- import / export ----------------------------------------------
     def import_csv(self, text: str, create_fields: bool = True, overwrite: bool = True,
-                   mapping: dict | None = None, skip_empty_columns: bool = True) -> dict:
+                   mapping: dict | None = None, skip_empty_columns: bool = True, group_id: int | None = None) -> dict:
         """Import CSV text. Columns become fields (created when missing). Returns counters."""
         csv.field_size_limit(10 ** 8)
         sample = text[:4096]
@@ -308,19 +464,26 @@ class DB:
                 self.add_field(k, label=h.strip() or k)
                 created_fields.append(k)
                 known.add(k)
+        if group_id is not None:
+            self.group(group_id)
+            self.add_group_fields(group_id, list(col_to_key.values()))
         created = updated = invalid = 0
         errors = []
         with self.lock:
             for i, r in enumerate(rows, start=2):
                 vals = {k: (r.get(h) or "").strip() for h, k in col_to_key.items()}
                 try:
-                    _, is_new = self.upsert_contact(vals, overwrite=overwrite, known=known)
+                    cid, is_new = self.upsert_contact(vals, overwrite=overwrite, known=known)
                     created += is_new
                     updated += not is_new
+                    if group_id is not None:
+                        self.conn.execute("INSERT OR IGNORE INTO group_members(group_id, contact_id, added_at) "
+                                          "VALUES(?,?,?)", (group_id, cid, now()))
                 except ValueError as e:
                     invalid += 1
                     if len(errors) < 20:
                         errors.append(f"riga {i}: {e}")
+            self.conn.commit()
         return {"rows": len(rows), "created": created, "updated": updated, "invalid": invalid,
                 "created_fields": created_fields, "errors": errors}
 

@@ -41,13 +41,50 @@ def unsubscribe_url(db: DB, contact_id: int) -> str:
 
 
 # ---- rendering ---------------------------------------------------------------
+def group_where(db: DB, group_id) -> tuple[str, list]:
+    if not db.one("SELECT id FROM groups WHERE id=?", (group_id,)):
+        raise ValueError("Lista inesistente")
+    return "EXISTS (SELECT 1 FROM group_members gm WHERE gm.contact_id = c.id AND gm.group_id = ?)", [int(group_id)]
+
+
 def segment_where(db: DB, segment_id) -> tuple[str, list]:
+    """A segment's contacts: members of its list that match its rules."""
     if not segment_id:
         return "1", []
-    seg = db.one("SELECT rules FROM segments WHERE id=?", (segment_id,))
+    seg = db.one("SELECT rules, group_id FROM segments WHERE id=?", (segment_id,))
     if not seg:
         raise ValueError("Segmento inesistente")
-    return segments.to_sql(json.loads(seg["rules"]), db.field_keys())
+    where, params = segments.to_sql(json.loads(seg["rules"]), db.field_keys())
+    if seg["group_id"]:
+        gw, gp = group_where(db, seg["group_id"])
+        where, params = f"({gw}) AND ({where})", [*gp, *params]
+    return where, params
+
+
+def targets_where(db: DB, targets) -> tuple[str, list]:
+    """Who a campaign goes to: anyone in at least one target (lists and segments, from any list).
+    A contact in several targets is counted and emailed once."""
+    parts, params = [], []
+    for t in targets or []:
+        kind = t.get("type")
+        if kind == "all":
+            return "1", []
+        if kind == "group":
+            w, p = group_where(db, t.get("id"))
+        elif kind == "segment":
+            w, p = segment_where(db, t.get("id"))
+        else:
+            raise ValueError(f"Destinatario non valido: {t}")
+        parts.append(f"({w})")
+        params += p
+    if not parts:
+        return "0", []
+    return " OR ".join(parts), params
+
+
+def campaign_targets(camp) -> list:
+    t = camp["targets"] if "targets" in camp.keys() else "[]"
+    return json.loads(t) if isinstance(t, str) else (t or [])
 
 
 def render_for(db: DB, campaign: dict, contact: dict) -> dict:
@@ -91,8 +128,8 @@ def send_test(db: DB, campaign: dict, provider_id, to: str, contact_id=None) -> 
 
 
 # ---- campaign lifecycle --------------------------------------------------------
-def audience_count(db: DB, segment_id) -> int:
-    where, params = segment_where(db, segment_id)
+def audience_count(db: DB, targets) -> int:
+    where, params = targets_where(db, targets)
     return db.one(f"SELECT COUNT(*) n FROM contacts c WHERE ({where}) AND c.status NOT IN ({SUPPRESSED_SQL})",
                   params)["n"]
 
@@ -113,7 +150,10 @@ def start_campaign(db: DB, cid: int) -> dict:
     bad = merge.unknown_tags(db.field_keys(), camp["subject"], camp["html"], camp["text"])
     if bad:
         raise ValueError("Merge tag sconosciuti: " + ", ".join(bad))
-    where, params = segment_where(db, camp["segment_id"])
+    targets = campaign_targets(camp)
+    if not targets:
+        raise ValueError("Scegli a chi inviare: almeno una lista o un segmento")
+    where, params = targets_where(db, targets)
     with db.lock:
         if camp["status"] == "draft":
             db.conn.execute(

@@ -32,6 +32,9 @@ OPERATORS = {
     "regex": "corrisponde all'espressione",
 }
 NO_VALUE = {"empty", "not_empty"}
+# Virtual field for group membership. A real field key must start with a letter, so it can't clash.
+GROUP_KEY = "_GROUP"
+GROUP_OPS = {"eq": "è nel gruppo", "neq": "non è nel gruppo"}
 MAX_DEPTH = 6
 
 
@@ -55,9 +58,23 @@ def _split_list(value) -> list[str]:
     return [str(v).strip() for v in items if str(v).strip() != ""]
 
 
+def _group_rule_sql(rule: dict) -> tuple[str, list]:
+    op = rule.get("op")
+    if op not in GROUP_OPS:
+        raise SegmentError(f"Operatore non valido per i gruppi: {op}")
+    try:
+        gid = int(rule.get("value"))
+    except (TypeError, ValueError):
+        raise SegmentError("Scegli un gruppo")
+    exists = "EXISTS (SELECT 1 FROM group_members gm WHERE gm.contact_id = c.id AND gm.group_id = ?)"
+    return (exists if op == "eq" else "NOT " + exists), [gid]
+
+
 def _rule_sql(rule: dict, fields: set[str]) -> tuple[str, list]:
     key = rule.get("field")
     op = rule.get("op")
+    if key == GROUP_KEY:
+        return _group_rule_sql(rule)
     if key not in fields:
         raise SegmentError(f"Campo inesistente: {key}")
     if op not in OPERATORS:
@@ -135,8 +152,10 @@ def to_sql(rules: dict | None, fields: set[str]) -> tuple[str, list]:
     return _group_sql(rules, fields)
 
 
-def describe(rules: dict | None, labels: dict[str, str] | None = None) -> str:
+def describe(rules: dict | None, labels: dict[str, str] | None = None,
+             group_names: dict[int, str] | None = None) -> str:
     labels = labels or {}
+    group_names = group_names or {}
     if not rules or not rules.get("rules"):
         return "Tutti i contatti"
 
@@ -145,6 +164,12 @@ def describe(rules: dict | None, labels: dict[str, str] | None = None) -> str:
         for r in g.get("rules", []):
             if "rules" in r:
                 bits.append("(" + walk(r) + ")")
+            elif r.get("field") == GROUP_KEY:
+                try:
+                    name = group_names.get(int(r.get("value")), "?")
+                except (TypeError, ValueError):
+                    name = "?"
+                bits.append(f'{GROUP_OPS.get(r.get("op"), r.get("op")).capitalize()} "{name}"')
             else:
                 op = OPERATORS.get(r.get("op"), r.get("op"))
                 val = "" if r.get("op") in NO_VALUE else f' "{r.get("value", "")}"'

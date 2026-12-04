@@ -56,12 +56,12 @@ async function loadMeta() {
   $("#counts").textContent = `${fmt(META.counts.sendable)} contattabili`;
 }
 const fieldLabel = (k) => (META.fields.find((f) => f.key === k) || {}).label || k;
-const fieldOptions = (sel, skip = []) => META.fields.filter((f) => !skip.includes(f.key)).map((f) => `<option value="${esc(f.key)}" ${f.key === sel ? "selected" : ""}>${esc(f.label)}</option>`).join("");
-const firstCustom = () => (META.fields.find((f) => !["EMAIL", "STATUS"].includes(f.key)) || { key: "EMAIL" }).key;
+const fieldOptions = (sel, skip = [], only = null) => META.fields.filter((f) => !skip.includes(f.key) && (!only || only.includes(f.key) || f.key === sel)).map((f) => `<option value="${esc(f.key)}" ${f.key === sel ? "selected" : ""}>${esc(f.label)}</option>`).join("");
+const firstCustom = (only = null) => (META.fields.find((f) => !["EMAIL", "STATUS"].includes(f.key) && (!only || only.includes(f.key))) || { key: "EMAIL" }).key;
 
 // ---------------------------------------------------------------- rules editor (segmentation)
 const emptyRules = () => ({ match: "all", rules: [] });
-function rulesEditor(container, rules, onChange) {
+function rulesEditor(container, rules, onChange, keys = null) {
   const changed = () => onChange && onChange(rules);
   const render = () => { container.innerHTML = ""; container.appendChild(groupEl(rules, true)); };
   function groupEl(g, top) {
@@ -72,8 +72,8 @@ function rulesEditor(container, rules, onChange) {
     head.innerHTML = `<select class="m"><option value="all" ${g.match === "all" ? "selected" : ""}>Tutte le condizioni</option><option value="any" ${g.match === "any" ? "selected" : ""}>Almeno una condizione</option></select>
       <span class="spacer"></span><button class="small add-r">+ Condizione</button><button class="small add-g" title="Gruppo di condizioni">+ Gruppo</button>${top ? "" : '<button class="small danger del-g">✕</button>'}`;
     $(".m", head).onchange = (e) => { g.match = e.target.value; changed(); };
-    $(".add-r", head).onclick = () => { g.rules.push({ field: firstCustom(), op: "eq", value: "" }); render(); changed(); };
-    $(".add-g", head).onclick = () => { g.rules.push({ match: "any", rules: [{ field: firstCustom(), op: "eq", value: "" }] }); render(); changed(); };
+    $(".add-r", head).onclick = () => { g.rules.push({ field: firstCustom(keys), op: "eq", value: "" }); render(); changed(); };
+    $(".add-g", head).onclick = () => { g.rules.push({ match: "any", rules: [{ field: firstCustom(keys), op: "eq", value: "" }] }); render(); changed(); };
     if (!top) $(".del-g", head).onclick = () => el._remove();
     if (g.rules.length > 1 || !top) el.appendChild(head);
     g.rules.forEach((r, i) => {
@@ -85,8 +85,8 @@ function rulesEditor(container, rules, onChange) {
       const add = document.createElement("div");
       add.className = "row";
       add.innerHTML = `<button class="small add-r">+ Condizione</button>${g.rules.length ? '<button class="small add-g">+ Gruppo</button>' : '<span class="muted small">Nessun filtro: tutti i contatti.</span>'}`;
-      $(".add-r", add).onclick = () => { g.rules.push({ field: firstCustom(), op: "eq", value: "" }); render(); changed(); };
-      if ($(".add-g", add)) $(".add-g", add).onclick = () => { g.rules.push({ match: "any", rules: [{ field: firstCustom(), op: "eq", value: "" }] }); render(); changed(); };
+      $(".add-r", add).onclick = () => { g.rules.push({ field: firstCustom(keys), op: "eq", value: "" }); render(); changed(); };
+      if ($(".add-g", add)) $(".add-g", add).onclick = () => { g.rules.push({ match: "any", rules: [{ field: firstCustom(keys), op: "eq", value: "" }] }); render(); changed(); };
       el.appendChild(add);
     }
     return el;
@@ -96,7 +96,7 @@ function rulesEditor(container, rules, onChange) {
     el.className = "rule";
     const ops = Object.entries(META.operators).map(([k, v]) => `<option value="${k}" ${k === r.op ? "selected" : ""}>${esc(v)}</option>`).join("");
     const listId = "dl" + Math.random().toString(36).slice(2);
-    el.innerHTML = `<select class="f">${fieldOptions(r.field)}</select><select class="o">${ops}</select>
+    el.innerHTML = `<select class="f">${fieldOptions(r.field, [], keys)}</select><select class="o">${ops}</select>
       <input class="v" list="${listId}" value="${esc(r.value)}" placeholder="valore (tocca per i suggerimenti)"><datalist id="${listId}"></datalist>
       <button class="small icon danger del" title="Rimuovi">✕</button>`;
     const v = $(".v", el);
@@ -124,53 +124,97 @@ const views = {};
 let current = "contacts", refreshTimer = null;
 function go(view, arg) {
   current = view; navToken++; clearInterval(refreshTimer); closeModal();
-  $$("#nav button").forEach((b) => b.classList.toggle("on", b.dataset.view === view));
+  const tab = view === "list" ? "lists" : view;
+  $$("#nav button").forEach((b) => b.classList.toggle("on", b.dataset.view === tab));
   $("#main").innerHTML = '<p class="muted">Caricamento…</p>';
   window.scrollTo(0, 0);
   guard(() => views[view](arg));
 }
 $$("#nav button").forEach((b) => (b.onclick = () => go(b.dataset.view)));
 
+// ---------------------------------------------------------------- lists (groups) helpers
+let GROUPS = [];
+async function loadGroups() { GROUPS = await api("/api/groups"); }
+const grp = (id) => GROUPS.find((g) => g.id === +id);
+// fields a list works with: its own columns plus email and status (null = every field)
+const listKeys = (gid) => { const g = grp(gid); return g && g.fields.length ? ["EMAIL", "STATUS", ...g.fields] : null; };
+const listOptions = (sel, none = "Tutti i contatti") => `<option value="0">${esc(none)}</option>` + GROUPS.map((g) => `<option value="${g.id}" ${g.id === +sel ? "selected" : ""}>${esc(g.name)} (${fmt(g.total)})</option>`).join("");
+// asks for a list: an existing one or a new name; resolves to its id (or null)
+function pickList(title, text, okLabel, sel = 0) {
+  return new Promise((resolve) => {
+    const box = modal(`<h2>${esc(title)}</h2>${text ? `<p class="muted small">${text}</p>` : ""}
+      <select id="pl" class="full">${listOptions(sel, "— scegli —").replace('value="0"', 'value=""')}<option value="new">＋ Nuova lista…</option></select>
+      <input id="pn" class="full" placeholder="Nome della nuova lista" style="margin-top:8px" hidden>${footer(okLabel)}`);
+    $("#pl", box).onchange = (e) => { $("#pn", box).hidden = e.target.value !== "new"; if (e.target.value === "new") $("#pn", box).focus(); };
+    $("#ok", box).onclick = () => guard(async () => {
+      const v = $("#pl", box).value;
+      if (!v) return toast("Scegli una lista", true);
+      let id = +v;
+      if (v === "new") { const g = await api("/api/groups", { method: "POST", body: { name: $("#pn", box).value } }); id = g.id; }
+      closeModal(); await loadGroups(); resolve(id);
+    });
+  });
+}
+
 // ---------------------------------------------------------------- contacts
-const cs = { rules: emptyRules(), q: "", page: 1, items: [], total: 0, showFilter: false };
-views.contacts = async () => {
+const cs = { rules: emptyRules(), q: "", page: 1, items: [], total: 0, showFilter: false, group: 0 };
+views.contacts = async (gid) => {
+  await loadGroups();
+  if (gid !== undefined && +gid !== cs.group) { cs.group = +gid; cs.rules = emptyRules(); cs.q = ""; }
+  if (cs.group && !grp(cs.group)) cs.group = 0;
+  const g = grp(cs.group);
   $("#main").innerHTML = `<div class="head"><h1>Contatti</h1><button class="icon" id="cmenu" title="Altro">⋯</button><button class="primary icon" id="cadd" title="Nuovo contatto">+</button></div>
+    <select id="cgrp" class="full" style="margin-bottom:8px">${listOptions(cs.group)}</select>
     <div class="row"><input id="cq" class="grow" type="search" placeholder="Cerca…" value="${esc(cs.q)}"><button id="cfbtn">Filtra${cs.rules.rules.length ? ` (${cs.rules.rules.length})` : ""}</button></div>
     <div class="card" id="cfilter" style="margin-top:10px" ${cs.showFilter ? "" : "hidden"}><div id="crules"></div>
-      <div class="row" style="margin-top:6px"><button class="small" id="csave">Salva come segmento</button><span class="spacer"></span>${cs.rules.rules.length ? '<button class="small" id="cclear">Azzera</button>' : ""}</div></div>
+      <div class="row" style="margin-top:6px"><button class="small" id="csave">Salva come segmento${g ? ` di ${esc(g.name)}` : ""}</button><span class="spacer"></span>${cs.rules.rules.length ? '<button class="small" id="cclear">Azzera</button>' : ""}</div></div>
     <p class="small muted" id="ctotal" style="margin:10px 2px"></p>
     <div class="list" id="clist"></div>
     <div class="row" style="margin-top:12px;justify-content:center"><button id="cmore" hidden>Carica altri</button></div>`;
-  rulesEditor($("#crules"), cs.rules, () => { $("#cfbtn").textContent = `Filtra${cs.rules.rules.length ? ` (${cs.rules.rules.length})` : ""}`; reload(); });
+  rulesEditor($("#crules"), cs.rules, () => { $("#cfbtn").textContent = `Filtra${cs.rules.rules.length ? ` (${cs.rules.rules.length})` : ""}`; reload(); }, listKeys(cs.group));
+  $("#cgrp").onchange = (e) => { cs.group = +e.target.value; cs.rules = emptyRules(); cs.page = 1; views.contacts(); };
   $("#cfbtn").onclick = () => { cs.showFilter = !cs.showFilter; $("#cfilter").hidden = !cs.showFilter; };
   if ($("#cclear")) $("#cclear").onclick = () => { cs.rules = emptyRules(); views.contacts(); };
   let t; $("#cq").oninput = (e) => { cs.q = e.target.value; clearTimeout(t); t = setTimeout(reload, 300); };
   $("#cadd").onclick = () => editContact(null);
   $("#csave").onclick = () => guard(async () => {
     const name = prompt("Nome del segmento"); if (!name) return;
-    await api("/api/segments", { method: "POST", body: { name, rules: cs.rules } }); toast("Segmento salvato");
+    await api("/api/segments", { method: "POST", body: { name, rules: cs.rules, group_id: cs.group || null } }); toast("Segmento salvato");
   });
   $("#cmore").onclick = () => { cs.page++; loadContacts(true); };
+  const scope = () => ({ rules: cs.rules, q: cs.q, group_id: cs.group || null });
   $("#cmenu").onclick = () => sheet("Contatti", [
-    { label: "📥  Importa CSV", run: importDialog },
-    { label: "📤  Esporta questi contatti (CSV)", run: () => (location.href = `/api/contacts/export?rules=${encodeURIComponent(JSON.stringify(cs.rules))}&q=${encodeURIComponent(cs.q)}`) },
-    { label: "✏️  Cambia un campo su questi contatti", run: bulkDialog },
-    { label: "🗑  Elimina questi contatti", danger: true, run: bulkDelete },
+    { label: "📥  Importa CSV", run: () => importDialog(cs.group) },
+    { label: "➕  Metti questi contatti in una lista…", run: () => guard(async () => {
+      const id = await pickList("Metti in una lista", `I ${fmt(cs.total)} contatti mostrati vengono aggiunti alla lista. Restano anche nelle altre.`, "Aggiungi");
+      const r = await api(`/api/groups/${id}/add`, { method: "POST", body: { rules: cs.rules, q: cs.q, from_group_id: cs.group || null } });
+      toast(`${fmt(r.added)} aggiunti a ${r.group.name}`);
+    }) },
+    ...(g ? [{ label: `➖  Togli questi contatti da ${g.name}`, run: () => guard(async () => {
+      if (!confirm(`Togliere ${fmt(cs.total)} contatti dalla lista ${g.name}? Restano nel database.`)) return;
+      const r = await api(`/api/groups/${g.id}/remove`, { method: "POST", body: { rules: cs.rules, q: cs.q, from_group_id: g.id } });
+      toast(`${fmt(r.removed)} tolti`); views.contacts();
+    }) }] : []),
+    { label: "📤  Esporta questi contatti (CSV)", run: () => (location.href = `/api/contacts/export?rules=${encodeURIComponent(JSON.stringify(cs.rules))}&q=${encodeURIComponent(cs.q)}&group_id=${cs.group}`) },
+    { label: "✏️  Cambia un campo su questi contatti", run: () => bulkDialog(scope()) },
+    { label: "🗑  Elimina questi contatti", danger: true, run: () => bulkDelete(scope()) },
   ]);
   const reload = () => { cs.page = 1; loadContacts(false); };
   await loadContacts(false);
 };
 const loadContacts = latest(async (current, append) => {
-  const p = new URLSearchParams({ rules: JSON.stringify(cs.rules), q: cs.q, page: cs.page, per_page: 50 });
+  const p = new URLSearchParams({ rules: JSON.stringify(cs.rules), q: cs.q, page: cs.page, per_page: 50, group_id: cs.group });
   let d;
   try { d = await api("/api/contacts?" + p); } catch (e) { if (current() && !(e instanceof Stale)) $("#ctotal").innerHTML = `<span class="err">${esc(e.message)}</span>`; return; }
   if (!current()) return;
   cs.total = d.total;
   cs.items = append ? cs.items.concat(d.contacts) : d.contacts;
   $("#ctotal").textContent = `${fmt(d.total)} contatti`;
+  const g = grp(cs.group);
   const extra = [...new Set(ruleFields(cs.rules))].filter((k) => !["EMAIL", "STATUS"].includes(k));
+  const cols = extra.length ? extra : g && g.fields.length ? g.fields.slice(0, 4) : null;
   const line = (c) => {
-    const keys = extra.length ? extra : META.fields.map((f) => f.key).filter((k) => !["EMAIL", "STATUS"].includes(k) && c.fields[k]).slice(0, 3);
+    const keys = cols || META.fields.map((f) => f.key).filter((k) => !["EMAIL", "STATUS"].includes(k) && c.fields[k]).slice(0, 3);
     return keys.map((k) => esc(c.fields[k] || "—")).join(" · ");
   };
   $("#clist").innerHTML = cs.items.map((c) => `<div class="item" data-id="${c.id}"><div class="main"><div class="t">${esc(c.email)}</div><div class="s">${line(c)}</div></div>${c.status !== "confirmed" ? pill(c.status) : ""}</div>`).join("")
@@ -179,19 +223,28 @@ const loadContacts = latest(async (current, append) => {
   $("#cmore").hidden = cs.items.length >= d.total;
 });
 async function editContact(id) {
-  const c = id ? await api(`/api/contacts/${id}`) : { fields: { STATUS: "confirmed" } };
+  const c = id ? await api(`/api/contacts/${id}`) : { fields: { STATUS: "confirmed" }, groups: cs.group ? [cs.group] : [] };
   const statuses = ["confirmed", "unsubscribed", "blacklisted", "bounced", "complained"];
   if (!statuses.includes(c.fields.STATUS)) statuses.push(c.fields.STATUS);
-  const box = modal(`<h2>${id ? esc(c.email) : "Nuovo contatto"}</h2>
-    ${META.fields.map((f) => `<label class="f">${esc(f.label)}</label>${f.key === "STATUS"
+  // show the columns of the contact's lists and any field with a value; the rest behind a toggle
+  const mine = new Set(["EMAIL", "STATUS", ...c.groups.flatMap((gid) => (grp(gid) || { fields: [] }).fields)]);
+  const shown = (f) => mine.has(f.key) || String(c.fields[f.key] ?? "") !== "" || !c.groups.length;
+  const input = (f) => `<label class="f">${esc(f.label)}</label>${f.key === "STATUS"
       ? `<select data-k="STATUS" class="full">${statuses.map((s) => `<option value="${esc(s)}" ${s === c.fields.STATUS ? "selected" : ""}>${esc(STATUS_LABEL[s] || s)}</option>`).join("")}</select>`
       : String(c.fields[f.key] || "").length > 70 ? `<textarea data-k="${esc(f.key)}" rows="3">${esc(c.fields[f.key])}</textarea>`
-      : `<input data-k="${esc(f.key)}" class="full" value="${esc(c.fields[f.key])}" ${f.key === "EMAIL" ? 'type="email"' : ""}>`}`).join("")}
+      : `<input data-k="${esc(f.key)}" class="full" value="${esc(c.fields[f.key])}" ${f.key === "EMAIL" ? 'type="email"' : ""}>`}`;
+  const hidden = META.fields.filter((f) => !shown(f));
+  const box = modal(`<h2>${id ? esc(c.email) : "Nuovo contatto"}</h2>
+    ${META.fields.filter(shown).map(input).join("")}
+    ${hidden.length ? `<div id="moref" hidden>${hidden.map(input).join("")}</div><button class="small" id="moreb" style="margin-top:10px">Mostra tutti i campi (${hidden.length})</button>` : ""}
+    ${GROUPS.length ? `<label class="f">Liste</label><div class="checks">${GROUPS.map((g) => `<label><input type="checkbox" data-g="${g.id}" ${c.groups.includes(g.id) ? "checked" : ""}> ${esc(g.name)}</label>`).join("")}</div>` : ""}
     ${footer("Salva", id ? '<button class="danger" id="del">Elimina</button>' : "")}`);
+  if ($("#moreb", box)) $("#moreb", box).onclick = (e) => { $("#moref", box).hidden = false; e.target.remove(); };
   $("#ok", box).onclick = () => guard(async () => {
     const fields = {}; $$("[data-k]", box).forEach((el) => (fields[el.dataset.k] = el.value));
-    if (id) await api(`/api/contacts/${id}`, { method: "PATCH", body: { fields } });
-    else await api("/api/contacts", { method: "POST", body: { fields } });
+    const groups = $$("[data-g]", box).filter((el) => el.checked).map((el) => +el.dataset.g);
+    if (id) await api(`/api/contacts/${id}`, { method: "PATCH", body: { fields, groups } });
+    else await api("/api/contacts", { method: "POST", body: { fields, groups } });
     closeModal(); toast("Salvato"); await loadMeta(); cs.page = 1; loadContacts(false);
   });
   if (id) $("#del", box).onclick = () => guard(async () => {
@@ -199,75 +252,154 @@ async function editContact(id) {
     await api(`/api/contacts/${id}`, { method: "DELETE" }); closeModal(); toast("Eliminato"); await loadMeta(); cs.page = 1; loadContacts(false);
   });
 }
-function importDialog() {
+function importDialog(gid = 0, after = () => views.contacts()) {
   const box = modal(`<h2>Importa contatti</h2>
-    <p class="muted small">File CSV (anche .csv.gz) con una colonna EMAIL. Ogni colonna diventa un campo. Chi c'è già viene aggiornato; chi si è disiscritto resta disiscritto.</p>
+    <p class="muted small">File CSV (anche .csv.gz) con una colonna EMAIL. Ogni colonna diventa un campo e una colonna della lista. Chi c'è già viene aggiornato; chi si è disiscritto resta disiscritto.</p>
     <input type="file" id="file" accept=".csv,.gz,.txt,text/csv" class="full">
+    <label class="f">Nella lista</label><select id="ilist" class="full">${listOptions(gid, "Nessuna lista")}<option value="new">＋ Nuova lista…</option></select>
+    <input id="iname" class="full" placeholder="Nome della nuova lista" style="margin-top:8px" hidden>
     <div id="res" style="margin-top:10px"></div>${footer("Importa")}`);
+  $("#ilist", box).onchange = (e) => ($("#iname", box).hidden = e.target.value !== "new");
   $("#ok", box).onclick = () => guard(async () => {
     const f = $("#file", box).files[0]; if (!f) return toast("Scegli un file", true);
+    const v = $("#ilist", box).value, name = $("#iname", box).value.trim();
+    if (v === "new" && !name) return toast("Scrivi il nome della lista", true);
+    const q = v === "new" ? `?group_name=${encodeURIComponent(name)}` : +v ? `?group_id=${+v}` : "";
     $("#ok", box).disabled = true; $("#res", box).textContent = "Importazione in corso…";
     try {
-      const r = await api("/api/contacts/import", { method: "POST", body: f, raw: true });
+      const r = await api("/api/contacts/import" + q, { method: "POST", body: f, raw: true });
       $("#res", box).innerHTML = `<p class="ok">${fmt(r.created)} nuovi, ${fmt(r.updated)} aggiornati${r.invalid ? `, ${fmt(r.invalid)} scartati` : ""}.</p>
         ${r.created_fields.length ? `<p class="small">${r.created_fields.length} campi creati.</p>` : ""}${r.errors.length ? `<p class="small err">${r.errors.map(esc).join("<br>")}</p>` : ""}`;
-      $("#ok", box).textContent = "Chiudi"; $("#ok", box).onclick = () => { closeModal(); views.contacts(); };
+      $("#ok", box).textContent = "Chiudi"; $("#ok", box).onclick = () => { closeModal(); after(); };
       await loadMeta();
     } finally { $("#ok", box).disabled = false; }
   });
 }
-function bulkDialog() {
-  const box = modal(`<h2>Cambia un campo</h2><p class="muted small">Su tutti i ${fmt(cs.total)} contatti mostrati (filtro e ricerca attuali).</p>
-    <label class="f">Campo</label><select id="bf" class="full">${fieldOptions("", ["EMAIL"])}</select>
+function bulkDialog(scope) {
+  const box = modal(`<h2>Cambia un campo</h2><p class="muted small">Su tutti i ${fmt(cs.total)} contatti mostrati (lista, filtro e ricerca attuali).</p>
+    <label class="f">Campo</label><select id="bf" class="full">${fieldOptions("", ["EMAIL"], listKeys(cs.group))}</select>
     <label class="f">Nuovo valore</label><input id="bv" class="full">${footer("Applica")}`);
   $("#ok", box).onclick = () => guard(async () => {
-    const r = await api("/api/contacts/bulk_set", { method: "POST", body: { rules: cs.rules, q: cs.q, field: $("#bf", box).value, value: $("#bv", box).value } });
+    const r = await api("/api/contacts/bulk_set", { method: "POST", body: { ...scope, field: $("#bf", box).value, value: $("#bv", box).value } });
     closeModal(); toast(`${fmt(r.updated)} contatti aggiornati`); await loadMeta(); cs.page = 1; loadContacts(false);
   });
 }
-function bulkDelete() {
+function bulkDelete(scope) {
   guard(async () => {
-    const c = prompt(`Eliminare ${fmt(cs.total)} contatti? Scrivi ELIMINA per confermare`); if (c !== "ELIMINA") return;
-    const r = await api("/api/contacts/bulk_delete", { method: "POST", body: { rules: cs.rules, q: cs.q, confirm: c } });
+    const c = prompt(`Eliminare ${fmt(cs.total)} contatti dal database (da tutte le liste)? Scrivi ELIMINA per confermare`); if (c !== "ELIMINA") return;
+    const r = await api("/api/contacts/bulk_delete", { method: "POST", body: { ...scope, confirm: c } });
     toast(`${fmt(r.deleted)} contatti eliminati`); await loadMeta(); cs.page = 1; loadContacts(false);
   });
 }
 
-// ---------------------------------------------------------------- segments
-views.segments = async () => {
-  const segs = await api("/api/segments");
-  $("#main").innerHTML = `<div class="head"><h1>Segmenti</h1><button class="primary icon" id="snew">+</button></div>
-    <div class="list">${segs.map((s) => `<div class="item" data-id="${s.id}"><div class="main"><div class="t">${esc(s.name)}</div><div class="s ${s.error ? "err" : ""}">${esc(s.error || s.description)}</div></div><div class="n">${fmt(s.sendable)}</div></div>`).join("")
-      || '<div class="empty">Nessun segmento. Un segmento è un gruppo di contatti scelto con regole su qualsiasi campo.</div>'}</div>`;
-  $("#snew").onclick = () => editSegment(null);
-  $$(".item").forEach((el) => (el.onclick = () => editSegment(segs.find((s) => s.id === +el.dataset.id))));
+// ---------------------------------------------------------------- lists and their segments
+views.lists = async () => {
+  const [, segs] = await Promise.all([loadGroups(), api("/api/segments")]);
+  const loose = segs.filter((s) => !s.group_id);
+  const segItem = (s) => `<div class="item" data-seg="${s.id}"><div class="main"><div class="t">${esc(s.name)}</div><div class="s ${s.error ? "err" : ""}">${esc(s.error || s.description)}</div></div><div class="n">${fmt(s.sendable)}</div></div>`;
+  $("#main").innerHTML = `<div class="head"><h1>Liste</h1><button class="primary icon" id="lnew" title="Nuova lista">+</button></div>
+    <div class="list">${GROUPS.map((g) => { const n = segs.filter((s) => s.group_id === g.id).length;
+      return `<div class="item" data-id="${g.id}"><div class="main"><div class="t">${esc(g.name)}</div><div class="s">${fmt(g.total)} contatti${n ? ` · ${n} segment${n === 1 ? "o" : "i"}` : ""}</div></div><div class="n">›</div></div>`; }).join("")
+      || '<div class="empty">Nessuna lista. Una lista è un gruppo di contatti con le sue colonne; dentro ci crei i segmenti.</div>'}</div>
+    ${loose.length ? `<h2>Segmenti su tutti i contatti</h2><div class="list">${loose.map(segItem).join("")}</div>` : ""}`;
+  $("#lnew").onclick = () => guard(async () => {
+    const name = prompt("Nome della lista"); if (!name) return;
+    const g = await api("/api/groups", { method: "POST", body: { name } }); go("list", g.id);
+  });
+  $$("[data-id]").forEach((el) => (el.onclick = () => go("list", +el.dataset.id)));
+  $$("[data-seg]").forEach((el) => (el.onclick = () => editSegment(segs.find((s) => s.id === +el.dataset.seg), 0)));
 };
-function editSegment(seg) {
+views.list = async (gid) => {
+  const [, all] = await Promise.all([loadGroups(), api("/api/segments")]);
+  const g = grp(gid); if (!g) return go("lists");
+  const segs = all.filter((s) => s.group_id === g.id);
+  $("#main").innerHTML = `<div class="head"><button class="icon" id="lback">‹</button><h1 class="grow">${esc(g.name)}</h1><button class="icon" id="lmenu">⋯</button></div>
+    <div class="card"><div class="stats" style="grid-template-columns:1fr 1fr"><div><b>${fmt(g.total)}</b><span>contatti</span></div><div><b>${fmt(g.sendable)}</b><span>contattabili</span></div></div>
+      <div class="actions two"><button id="lcont">👥 Vedi i contatti</button><button class="primary" id="lcamp">✉️ Nuova campagna</button></div></div>
+    <div class="row"><h2 class="grow">Segmenti</h2><button class="small" id="snew">+ Nuovo segmento</button></div>
+    <div class="list">${segs.map((s) => `<div class="item" data-seg="${s.id}"><div class="main"><div class="t">${esc(s.name)}</div><div class="s ${s.error ? "err" : ""}">${esc(s.error || s.description)}</div></div><div class="n">${fmt(s.sendable)}</div></div>`).join("")
+      || '<div class="empty small">Nessun segmento. Un segmento è una parte di questa lista scelta con un filtro (es. CITTÀ è Roma).</div>'}</div>
+    <div class="row"><h2 class="grow">Colonne</h2><button class="small" id="lcols">Modifica</button></div>
+    <p class="small">${g.fields.length ? g.fields.map((k) => `<code>${esc(fieldLabel(k))}</code>`).join(" ") : '<span class="muted">Nessuna colonna scelta: si vedono tutti i campi.</span>'}</p>`;
+  $("#lback").onclick = () => go("lists");
+  $("#lcont").onclick = () => go("contacts", g.id);
+  $("#lcamp").onclick = () => guard(async () => { const c = await api("/api/campaigns", { method: "POST", body: { name: `Campagna ${g.name}`, targets: [{ type: "group", id: g.id }] } }); go("campaigns"); openCampaign(c.id); });
+  $("#snew").onclick = () => editSegment(null, g.id);
+  $$("[data-seg]").forEach((el) => (el.onclick = () => editSegment(segs.find((s) => s.id === +el.dataset.seg), g.id)));
+  $("#lcols").onclick = () => columnsDialog(g);
+  $("#lmenu").onclick = () => sheet(g.name, [
+    { label: "✏️  Rinomina", run: () => guard(async () => { const name = prompt("Nuovo nome", g.name); if (!name) return; await api(`/api/groups/${g.id}`, { method: "PUT", body: { name } }); views.list(g.id); }) },
+    { label: "📥  Importa CSV in questa lista", run: () => importDialog(g.id, () => views.list(g.id)) },
+    { label: "➕  Aggiungi contatti con un filtro", run: () => addByFilter(g) },
+    { label: "🧱  Colonne", run: () => columnsDialog(g) },
+    { label: "🗑  Elimina lista", danger: true, run: () => guard(async () => {
+      if (!confirm(`Eliminare la lista ${g.name} e i suoi ${segs.length} segmenti? I contatti restano nel database.`)) return;
+      await api(`/api/groups/${g.id}`, { method: "DELETE" }); toast("Lista eliminata"); go("lists");
+    }) },
+  ]);
+};
+function columnsDialog(g) {
+  const keys = META.fields.map((f) => f.key).filter((k) => !["EMAIL", "STATUS"].includes(k));
+  const order = [...g.fields, ...keys.filter((k) => !g.fields.includes(k))];
+  const box = modal(`<h2>Colonne di ${esc(g.name)}</h2><p class="muted small">Le colonne si vedono nei contatti di questa lista, nei suoi filtri e nei campi personalizzati delle email. Email e stato ci sono sempre.</p>
+    <div class="checks">${order.map((k) => `<label><input type="checkbox" data-k="${esc(k)}" ${g.fields.includes(k) ? "checked" : ""}> ${esc(fieldLabel(k))} <code>${esc(k)}</code></label>`).join("")}</div>
+    <label class="f">Nuova colonna</label><input id="ncol" class="full" placeholder="es. REFERENTE" autocapitalize="characters">${footer("Salva")}`);
+  $("#ok", box).onclick = () => guard(async () => {
+    const fields = $$("[data-k]", box).filter((el) => el.checked).map((el) => el.dataset.k);
+    const extra = $("#ncol", box).value.trim().toUpperCase().replace(/[^A-Z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
+    if (extra) fields.push(extra);
+    await api(`/api/groups/${g.id}/fields`, { method: "PUT", body: { fields, create: extra ? [extra] : [] } });
+    closeModal(); toast("Colonne salvate"); await loadMeta(); views.list(g.id);
+  });
+}
+function addByFilter(g) {
+  const rules = { match: "all", rules: [{ field: firstCustom(keys), op: "eq", value: "" }] };
+  const box = modal(`<h2>Aggiungi a ${esc(g.name)}</h2>
+    <label class="f">Prendi i contatti da</label><select id="afrom" class="full">${listOptions(0)}</select>
+    <label class="f">Che corrispondono a</label><div id="arules"></div><p id="acount" class="small"></p>${footer("Aggiungi")}`);
+  const from = () => +$("#afrom", box).value;
+  const count = latest(async (current) => {
+    try {
+      const d = await api("/api/contacts?" + new URLSearchParams({ rules: JSON.stringify(rules), per_page: 1, group_id: from() }));
+      if (current()) $("#acount", box).innerHTML = `<b>${fmt(d.total)}</b> contatti corrispondono`;
+    } catch (e) { if (current() && !(e instanceof Stale)) $("#acount", box).innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+  });
+  rulesEditor($("#arules", box), rules, count);
+  $("#afrom", box).onchange = count; count();
+  $("#ok", box).onclick = () => guard(async () => {
+    const r = await api(`/api/groups/${g.id}/add`, { method: "POST", body: { rules, from_group_id: from() || null } });
+    closeModal(); toast(`${fmt(r.added)} aggiunti`); views.list(g.id);
+  });
+}
+function editSegment(seg, gid) {
+  const g = grp(gid);
+  const keys = listKeys(gid);
   const rules = seg ? JSON.parse(JSON.stringify(seg.rules)) : emptyRules();
-  if (!seg) rules.rules.push({ field: firstCustom(), op: "eq", value: "" });
-  $("#main").innerHTML = `<div class="head"><button class="icon" id="sback">‹</button><h1>${seg ? "Segmento" : "Nuovo segmento"}</h1></div>
+  if (!seg) rules.rules.push({ field: firstCustom(keys), op: "eq", value: "" });
+  const back = () => (g ? go("list", g.id) : go("lists"));
+  $("#main").innerHTML = `<div class="head"><button class="icon" id="sback">‹</button><h1>${seg ? "Segmento" : "Nuovo segmento"}${g ? ` <span class="muted small">di ${esc(g.name)}</span>` : ""}</h1></div>
     <div class="card"><input id="sname" class="full" placeholder="Nome del segmento" value="${esc(seg ? seg.name : "")}">
-    <label class="f">Chi ne fa parte</label><div id="srules"></div>
+    <label class="f">Chi ne fa parte${g ? `, tra i contatti di ${esc(g.name)}` : ""}</label><div id="srules"></div>
     <p id="scount" style="margin:12px 0 0"></p>
     <div class="actions">${seg ? '<button class="danger" id="sdel">Elimina</button>' : ""}<button class="primary" id="ssave">Salva</button></div></div>
     <h2>Esempi</h2><div class="list" id="ssample"></div>`;
   const preview = latest(async (current) => {
     try {
-      const d = await api("/api/segments/preview", { method: "POST", body: { rules } });
+      const d = await api("/api/segments/preview", { method: "POST", body: { rules, group_id: gid || null } });
       if (!current()) return;
       $("#scount").innerHTML = `<b>${fmt(d.sendable)}</b> contatti raggiungibili <span class="muted small">(${fmt(d.total)} corrispondono, esclusi disiscritti e blacklist)</span>`;
-      const keys = [...new Set(ruleFields(rules))].filter((k) => k !== "EMAIL");
-      $("#ssample").innerHTML = d.sample.map((c) => `<div class="item"><div class="main"><div class="t">${esc(c.email)}</div><div class="s">${keys.map((k) => esc(c.fields[k] || "—")).join(" · ")}</div></div></div>`).join("") || '<div class="empty">Nessun contatto corrisponde.</div>';
+      const ks = [...new Set(ruleFields(rules))].filter((k) => k !== "EMAIL");
+      $("#ssample").innerHTML = d.sample.map((c) => `<div class="item"><div class="main"><div class="t">${esc(c.email)}</div><div class="s">${ks.map((k) => esc(c.fields[k] || "—")).join(" · ")}</div></div></div>`).join("") || '<div class="empty">Nessun contatto corrisponde.</div>';
     } catch (e) { if (current()) $("#scount").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
   });
-  rulesEditor($("#srules"), rules, preview);
+  rulesEditor($("#srules"), rules, preview, keys);
   preview();
-  $("#sback").onclick = () => go("segments");
-  if (seg) $("#sdel").onclick = () => guard(async () => { if (!confirm("Eliminare il segmento?")) return; await api(`/api/segments/${seg.id}`, { method: "DELETE" }); go("segments"); });
+  $("#sback").onclick = back;
+  if (seg) $("#sdel").onclick = () => guard(async () => { if (!confirm("Eliminare il segmento?")) return; await api(`/api/segments/${seg.id}`, { method: "DELETE" }); back(); });
   $("#ssave").onclick = () => guard(async () => {
-    const body = { name: $("#sname").value, rules };
+    const body = { name: $("#sname").value, rules, group_id: gid || null };
     if (seg) await api(`/api/segments/${seg.id}`, { method: "PUT", body }); else await api("/api/segments", { method: "POST", body });
-    toast("Segmento salvato"); go("segments");
+    toast("Segmento salvato"); back();
   });
 }
 
@@ -275,14 +407,14 @@ function editSegment(seg) {
 views.campaigns = async () => {
   const camps = await api("/api/campaigns");
   $("#main").innerHTML = `<div class="head"><h1>Campagne</h1><button class="primary icon" id="cnew">+</button></div>
-    <div class="list">${camps.map((c) => `<div class="item" data-id="${c.id}"><div class="main"><div class="t">${esc(c.name)}</div><div class="s">${c.status === "draft" ? `${fmt(c.audience)} destinatari` : `${fmt(c.stats.sent)} inviate su ${fmt(c.stats.total)}`}</div></div>${pill(c.status)}</div>`).join("")
+    <div class="list">${camps.map((c) => `<div class="item" data-id="${c.id}"><div class="main"><div class="t">${esc(c.name)}</div><div class="s">${c.status === "draft" ? `${fmt(c.audience)} destinatari${c.targets.length ? "" : " · scegli a chi"}` : `${fmt(c.stats.sent)} inviate su ${fmt(c.stats.total)}`}</div></div>${pill(c.status)}</div>`).join("")
       || '<div class="empty">Nessuna campagna. Prima aggiungi un fornitore in Impostazioni.</div>'}</div>`;
-  $("#cnew").onclick = () => guard(async () => { const c = await api("/api/campaigns", { method: "POST", body: { name: "Nuova campagna" } }); openCampaign(c.id); });
+  $("#cnew").onclick = () => guard(async () => { const c = await api("/api/campaigns", { method: "POST", body: { name: "Nuova campagna", targets: [] } }); openCampaign(c.id); });
   $$(".item").forEach((el) => (el.onclick = () => openCampaign(+el.dataset.id)));
 };
 async function openCampaign(id) {
   clearInterval(refreshTimer);
-  const [c, segs, provs] = await Promise.all([api(`/api/campaigns/${id}`), api("/api/segments"), api("/api/providers")]);
+  const [c, segs, provs] = await Promise.all([api(`/api/campaigns/${id}`), api("/api/segments"), api("/api/providers"), loadGroups()]);
   return c.status === "draft" ? editCampaign(c, segs, provs) : campaignProgress(c, provs);
 }
 const isHtml = (s) => /<[a-z][\s\S]*>/i.test(s || "");
@@ -290,17 +422,33 @@ const isHtml = (s) => /<[a-z][\s\S]*>/i.test(s || "");
 const textToHtml = (t) => t.split(/\n{2,}/).map((p) => `<p>${p.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\n/g, "<br>")}</p>`).join("\n");
 function editCampaign(c, segs, provs) {
   const bodyValue = c.text && c.html === textToHtml(c.text) ? c.text : c.html;
-  const tagOpts = META.fields.map((f) => `<option value="{{${esc(f.key)}}}">${esc(f.label)}</option>`).join("")
-    + `<option value="{{UNSUBSCRIBE_URL}}">Link disiscrizione</option><option value="{{TODAY}}">Data di oggi</option>`;
+  const targets = (c.targets || []).map((t) => ({ ...t }));
+  const segById = (id) => segs.find((s) => s.id === id);
+  const targetLabel = (t) => t.type === "all" ? "Tutti i contatti" : t.type === "group" ? `Lista ${(grp(t.id) || { name: "?" }).name}`
+    : (() => { const s = segById(t.id) || { name: "?" }; return `${s.group_name ? s.group_name + " › " : ""}${s.name}`; })();
+  const addOpts = () => `<option value="">＋ Aggiungi una lista o un segmento…</option><option value="all">Tutti i contatti</option>`
+    + GROUPS.map((g) => `<optgroup label="${esc(g.name)}"><option value="group:${g.id}">Tutta la lista (${fmt(g.sendable)})</option>${segs.filter((s) => s.group_id === g.id).map((s) => `<option value="segment:${s.id}">${esc(s.name)} (${fmt(s.sendable)})</option>`).join("")}</optgroup>`).join("")
+    + (segs.some((s) => !s.group_id) ? `<optgroup label="Segmenti su tutti i contatti">${segs.filter((s) => !s.group_id).map((s) => `<option value="segment:${s.id}">${esc(s.name)} (${fmt(s.sendable)})</option>`).join("")}</optgroup>` : "");
+  // merge tags: the columns of the chosen lists come first
+  const tagOpts = () => {
+    const gids = targets.map((t) => t.type === "group" ? t.id : t.type === "segment" ? (segById(t.id) || {}).group_id : null).filter(Boolean);
+    const mine = [...new Set(gids.flatMap((id) => (grp(id) || { fields: [] }).fields))];
+    const opt = (k) => `<option value="{{${esc(k)}}}">${esc(fieldLabel(k))}</option>`;
+    const rest = META.fields.map((f) => f.key).filter((k) => !mine.includes(k));
+    return `<option value="">＋ Inserisci un campo personalizzato…</option>`
+      + (mine.length ? `<optgroup label="Colonne delle liste scelte">${["EMAIL", ...mine].map(opt).join("")}</optgroup><optgroup label="Altri campi">${rest.filter((k) => k !== "EMAIL").map(opt).join("")}` : rest.map(opt).join(""))
+      + `<option value="{{UNSUBSCRIBE_URL}}">Link disiscrizione</option><option value="{{TODAY}}">Data di oggi</option>${mine.length ? "</optgroup>" : ""}`;
+  };
   $("#main").innerHTML = `<div class="head"><button class="icon" id="cback">‹</button><h1 class="grow">${esc(c.name)}</h1><button class="icon" id="cmenu">⋯</button></div>
   <div class="split">
    <div class="card">
     <input id="cname" class="full" value="${esc(c.name)}" placeholder="Nome campagna">
-    <label class="f">A chi</label><select id="cseg" class="full"><option value="">Tutti i contatti</option>${segs.map((s) => `<option value="${s.id}" ${s.id === c.segment_id ? "selected" : ""}>${esc(s.name)} (${fmt(s.sendable)})</option>`).join("")}</select>
+    <label class="f">A chi (liste e segmenti, anche di liste diverse: chi è in più di uno riceve una sola email)</label>
+    <div class="chips" id="ctargets"></div><select id="caddt" class="full">${addOpts()}</select><p class="small" id="caud" style="margin:6px 2px 0"></p>
     <label class="f">Invia con</label><select id="cprov" class="full"><option value="">— scegli un fornitore —</option>${provs.map((p) => `<option value="${p.id}" ${p.id === c.provider_id ? "selected" : ""}>${esc(p.name)} · ${esc(p.from_email)}</option>`).join("")}</select>
     <label class="f">Oggetto</label><input id="csubj" class="mt full" value="${esc(c.subject)}">
     <label class="f">Messaggio (HTML o testo)</label><textarea id="chtml" class="mt" rows="12">${esc(bodyValue)}</textarea>
-    <div class="row" style="margin-top:8px"><select id="ctag" class="grow"><option value="">＋ Inserisci un campo personalizzato…</option>${tagOpts}</select></div>
+    <div class="row" style="margin-top:8px"><select id="ctag" class="grow">${tagOpts()}</select></div>
     <details class="small" style="margin-top:10px"><summary>Come funzionano i campi personalizzati</summary>
       <p><code>{{FNAME}}</code> mette il valore del campo.<br><code>{{FNAME|Gentile cliente}}</code> usa “Gentile cliente” se il campo è vuoto.<br>
       <code>{{FNAME:title}}</code> Iniziali Maiuscole (anche <code>upper</code>, <code>lower</code>, <code>capitalize</code>).<br>
@@ -316,27 +464,46 @@ function editCampaign(c, segs, provs) {
     <iframe class="preview-frame" id="vframe" sandbox=""></iframe>
    </div>
   </div>`;
-  let lastField = $("#chtml"), offset = 0;
+  let lastField = $("#chtml"), offset = 0, dirty = false;
   $$(".mt").forEach((el) => el.addEventListener("focus", () => (lastField = el)));
   $("#ctag").onchange = (e) => {
     const t = e.target.value; e.target.value = ""; if (!t) return;
     const el = lastField, s = el.selectionStart ?? el.value.length, en = el.selectionEnd ?? s;
     el.value = el.value.slice(0, s) + t + el.value.slice(en); el.focus(); el.selectionStart = el.selectionEnd = s + t.length; schedule();
   };
-  const body = () => ({ name: $("#cname").value, segment_id: +$("#cseg").value || null, provider_id: +$("#cprov").value || null, subject: $("#csubj").value, html: $("#chtml").value, text: "" });
+  const body = () => ({ name: $("#cname").value, targets, provider_id: +$("#cprov").value || null, subject: $("#csubj").value, html: $("#chtml").value, text: "" });
   const preview = latest(async (current) => {
     try {
       const d = await api("/api/preview", { method: "POST", body: { ...body(), offset } });
       if (!current()) return;
       $("#vsubj").textContent = d.subject || "(senza oggetto)";
       $("#vframe").srcdoc = isHtml($("#chtml").value) ? d.html : `<pre style="font:15px/1.5 system-ui;white-space:pre-wrap">${esc(d.text)}</pre>`;
-      $("#vwho").textContent = d.contact.email ? `Come la vede ${d.contact.email}` : "Nessun contatto nel segmento";
+      $("#vwho").textContent = d.contact.email ? `Come la vede ${d.contact.email}` : "Nessun destinatario scelto";
       $("#cwarn").textContent = d.unknown_tags.length ? "Campi inesistenti: " + d.unknown_tags.join(", ") : "";
     } catch (e) { if (current()) $("#cwarn").textContent = e.message; }
   });
   let t; const schedule = () => { clearTimeout(t); t = setTimeout(preview, 400); };
   ["#csubj", "#chtml"].forEach((s) => ($(s).oninput = schedule));
-  $("#cseg").onchange = () => { offset = 0; schedule(); };
+  const audience = latest(async (current) => {
+    try { const d = await api("/api/audience", { method: "POST", body: { targets } }); if (current()) $("#caud").innerHTML = targets.length ? `<b>${fmt(d.count)}</b> destinatari` : '<span class="err">Aggiungi almeno una lista o un segmento</span>'; }
+    catch (e) { if (current()) $("#caud").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+  });
+  const drawTargets = () => {
+    $("#ctargets").innerHTML = targets.map((t, i) => `<span class="chip">${esc(targetLabel(t))}<button data-i="${i}" title="Togli">✕</button></span>`).join("");
+    $$("#ctargets button").forEach((b) => (b.onclick = () => { targets.splice(+b.dataset.i, 1); changedTargets(); }));
+    $("#ctag").innerHTML = tagOpts();
+    audience();
+  };
+  const changedTargets = () => { dirty = true; offset = 0; drawTargets(); schedule(); };
+  $("#caddt").onchange = (e) => {
+    const v = e.target.value; e.target.value = ""; if (!v) return;
+    const [type, id] = v.split(":"); const t = type === "all" ? { type } : { type, id: +id };
+    if (type === "all") targets.length = 0;
+    else { const i = targets.findIndex((x) => x.type === "all"); if (i >= 0) targets.splice(i, 1); }
+    if (!targets.some((x) => x.type === t.type && x.id === t.id)) targets.push(t);
+    changedTargets();
+  };
+  drawTargets();
   $("#vprev").onclick = () => { offset = Math.max(0, offset - 1); preview(); };
   $("#vnext").onclick = () => { offset++; preview(); };
   preview();
@@ -346,7 +513,7 @@ function editCampaign(c, segs, provs) {
     if (b.html && !isHtml(b.html)) { b.text = b.html; b.html = textToHtml(b.html); }
     await api(`/api/campaigns/${c.id}`, { method: "PUT", body: b });
   };
-  let dirty = false; $$("#main input, #main textarea, #main select").forEach((el) => el.addEventListener("input", () => (dirty = true)));
+  $$("#main input, #main textarea, #main select").forEach((el) => el.addEventListener("input", () => (dirty = true)));
   $("#cback").onclick = () => guard(async () => { if (dirty) await save(); go("campaigns"); });
   $("#cmenu").onclick = () => sheet("Campagna", [
     { label: "💾  Salva bozza", run: () => guard(async () => { await save(); dirty = false; toast("Salvata"); }) },
@@ -364,6 +531,7 @@ function editCampaign(c, segs, provs) {
   $("#cstart").onclick = () => guard(async () => {
     await save(); dirty = false;
     const fresh = await api(`/api/campaigns/${c.id}`);
+    if (!fresh.targets.length) return toast("Scegli a chi inviare: aggiungi una lista o un segmento", true);
     if (!fresh.provider_id) return toast("Scegli con quale fornitore inviare", true);
     if (fresh.unknown_tags.length) return toast("Campi inesistenti: " + fresh.unknown_tags.join(", "), true);
     const prov = provs.find((p) => p.id === fresh.provider_id) || {};
@@ -479,7 +647,7 @@ function editProvider(p) {
   }
 }
 async function fieldsTab(el) {
-  el.innerHTML = `<p class="small muted">Ogni campo si usa nelle email come <code>{{CHIAVE}}</code> e nei filtri dei segmenti.</p>
+  el.innerHTML = `<p class="small muted">Ogni campo si usa nelle email come <code>{{CHIAVE}}</code> e nei filtri dei segmenti. Ogni lista sceglie quali campi usare come sue colonne (Liste → lista → Colonne).</p>
     <div class="list">${META.fields.map((f) => `<div class="item" data-k="${esc(f.key)}"><div class="main"><div class="t">${esc(f.label)}</div><div class="s"><code>{{${esc(f.key)}}}</code> · ${esc({ text: "testo", number: "numero", date: "data", boolean: "sì/no" }[f.type] || f.type)}</div></div></div>`).join("")}</div>
     <div class="actions"><button class="primary" id="fnew">+ Nuovo campo</button></div>`;
   $("#fnew").onclick = () => editField(null);
