@@ -1,6 +1,6 @@
 // Service worker: caches the app shell so the PWA opens instantly and offline.
 // API calls always go to the network (data is never cached).
-const CACHE = "mailer-v1";
+const CACHE = "mailer-v2";
 const SHELL = ["/", "/static/app.css", "/static/app.js", "/static/icon.svg", "/static/icon-192.png", "/manifest.webmanifest"];
 
 self.addEventListener("install", (e) => {
@@ -11,7 +11,7 @@ self.addEventListener("activate", (e) => {
 });
 self.addEventListener("fetch", (e) => {
   const url = new URL(e.request.url);
-  if (e.request.method !== "GET" || url.origin !== location.origin || url.pathname.startsWith("/api/") || url.pathname.startsWith("/u/")) return;
+  if (e.request.method !== "GET" || url.origin !== location.origin || url.pathname.startsWith("/api/") || url.pathname.startsWith("/u/") || ["/login", "/logout"].includes(url.pathname)) return;
   // network first, cache as fallback: updates show up at once, offline still opens
   e.respondWith(
     fetch(e.request)

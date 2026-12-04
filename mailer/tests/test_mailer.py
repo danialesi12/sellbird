@@ -274,9 +274,31 @@ def test_unsubscribe_link(client, db):
     assert client.post(f"/u/{cid}.deadbeef").status_code == 404
 
 
-def test_password_protection(db, monkeypatch):
+def test_login_page(db, monkeypatch):
     monkeypatch.setenv("MAILER_PASSWORD", "pw")
     c = TestClient(create_app(db, start_worker=False))
     assert c.get("/api/meta").status_code == 401
-    assert c.get("/api/meta", auth=("x", "pw")).status_code == 200
+    r = c.get("/", follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/login"
+    assert "Password" in c.get("/login").text
     assert c.get("/manifest.webmanifest").status_code == 200
+    assert c.post("/login", data={"password": "nope"}).status_code == 401
+    r = c.post("/login", data={"password": "pw"}, follow_redirects=False)
+    assert r.status_code == 303 and "mailer_session" in r.cookies
+    assert c.get("/api/meta").status_code == 200
+    c.cookies.set("mailer_session", "9999999999.forged")
+    assert c.get("/api/meta").status_code == 401
+    c.post("/login", data={"password": "pw"})
+    c.post("/logout")
+    assert c.get("/api/meta").status_code == 401
+
+
+def test_login_lockout(db, monkeypatch):
+    monkeypatch.setenv("MAILER_PASSWORD", "pw")
+    import asyncio
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(asyncio, "sleep", lambda s: real_sleep(0))
+    c = TestClient(create_app(db, start_worker=False))
+    for _ in range(10):
+        c.post("/login", data={"password": "x"})
+    assert c.post("/login", data={"password": "pw"}).status_code == 429

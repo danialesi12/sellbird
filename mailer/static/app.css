@@ -88,3 +88,9 @@ code{background:var(--soft);padding:1px 5px;border-radius:5px;font-size:13px}
 .actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
 .actions .primary{margin-left:auto}
 details summary{cursor:pointer;color:var(--acc)}
+body.login{padding:0;min-height:100vh;display:flex;align-items:center;justify-content:center}
+.login-box{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:28px 24px;width:min(360px,92vw);text-align:center}
+.login-box h1{margin:10px 0 14px}
+.login-box label{text-align:left}
+.login-box button{margin-top:14px;width:100%}
+.login-box .err{margin:10px 0 0}

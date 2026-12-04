@@ -23,6 +23,7 @@ async function api(path, opts = {}) {
   }
   const r = await fetch(path, init);
   const data = (r.headers.get("content-type") || "").includes("json") ? await r.json() : await r.text();
+  if (r.status === 401) { location.href = "/login"; throw new Stale(); }
   if (init.method === "GET" && token !== navToken) throw new Stale();
   if (!r.ok) {
     const d = data && (data.error || data.detail);
@@ -511,7 +512,8 @@ async function generalTab(el) {
     <input id="purl" class="full" value="${esc(META.settings.public_url)}" placeholder="https://mailer.tuodominio.it">
     <p class="small muted">Serve al link di disiscrizione <code>{{UNSUBSCRIBE_URL}}</code>, che viene messo anche nell'intestazione List-Unsubscribe di ogni email. Deve essere un indirizzo raggiungibile da Internet.</p>
     <div class="actions"><button class="primary" id="gsave">Salva</button></div></div>
-    <p class="small muted">${fmt(META.counts.contacts)} contatti in totale, ${fmt(META.counts.sendable)} contattabili.</p>`;
+    <p class="small muted">${fmt(META.counts.contacts)} contatti in totale, ${fmt(META.counts.sendable)} contattabili.</p>
+    <form method="post" action="/logout" class="actions"><button type="submit">Esci</button></form>`;
   $("#gsave").onclick = () => guard(async () => { await api("/api/settings", { method: "PUT", body: { public_url: $("#purl").value } }); toast("Salvato"); });
 }
 

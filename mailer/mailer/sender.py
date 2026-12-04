@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import threading
 import time
 from datetime import datetime, timezone
@@ -35,7 +36,7 @@ def check_unsubscribe_token(db: DB, token: str) -> int | None:
 
 
 def unsubscribe_url(db: DB, contact_id: int) -> str:
-    base = (db.get_setting("public_url") or "http://127.0.0.1:8025").rstrip("/")
+    base = (db.get_setting("public_url") or os.environ.get("MAILER_PUBLIC_URL") or "http://127.0.0.1:8025").rstrip("/")
     return f"{base}/u/{unsubscribe_token(db, contact_id)}"
 
 

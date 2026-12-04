@@ -1,20 +1,26 @@
 """Web app: JSON API + a single-page UI served from mailer/static."""
 from __future__ import annotations
 
-import base64
+import asyncio
 import gzip
+import hashlib
+import hmac
 import json
 import os
 import secrets
+import time
 from pathlib import Path
+from urllib.parse import parse_qs
 
 from fastapi import Body, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from . import merge, providers, segments, sender
 from .db import DB, SUPPRESSED_STATUSES, json_path, now
 
 STATIC = Path(__file__).resolve().parent.parent / "static"
+SESSION_COOKIE = "mailer_session"
+SESSION_DAYS = 30
 
 
 def create_app(db: DB | None = None, start_worker: bool = True) -> FastAPI:
@@ -34,21 +40,69 @@ def create_app(db: DB | None = None, start_worker: bool = True) -> FastAPI:
         def _stop():
             worker.stop()
 
+    # ---- login -------------------------------------------------------------------
+    # With MAILER_PASSWORD set, every page needs a signed session cookie from /login.
+    # The key mixes in the password, so changing it signs everyone out.
+    session_key = hashlib.sha256((db.get_setting("secret") + "\0" + password).encode()).digest()
+    failures: dict[str, list[float]] = {}
+    public_paths = ("/login", "/logout", "/manifest.webmanifest", "/sw.js", "/static/app.css")
+
+    def make_session() -> str:
+        exp = str(int(time.time()) + SESSION_DAYS * 86400)
+        return exp + "." + hmac.new(session_key, exp.encode(), hashlib.sha256).hexdigest()
+
+    def valid_session(token: str) -> bool:
+        try:
+            exp, sig = token.split(".", 1)
+            good = hmac.new(session_key, exp.encode(), hashlib.sha256).hexdigest()
+            return hmac.compare_digest(sig, good) and int(exp) > time.time()
+        except ValueError:
+            return False
+
+    def client_ip(request: Request) -> str:
+        fwd = request.headers.get("x-forwarded-for", "")
+        return fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else "?")
+
     @app.middleware("http")
     async def auth(request: Request, call_next):
-        public = request.url.path.startswith(("/u/", "/static/icon")) or request.url.path in ("/manifest.webmanifest", "/sw.js")
-        if password and not public:
-            hdr = request.headers.get("authorization", "")
-            ok = False
-            if hdr.lower().startswith("basic "):
-                try:
-                    _, pwd = base64.b64decode(hdr[6:]).decode().split(":", 1)
-                    ok = secrets.compare_digest(pwd, password)
-                except (ValueError, UnicodeDecodeError):
-                    ok = False
-            if not ok:
-                return Response(status_code=401, headers={"WWW-Authenticate": 'Basic realm="mailer"'})
+        path = request.url.path
+        public = path.startswith(("/u/", "/static/icon")) or path in public_paths
+        if password and not public and not valid_session(request.cookies.get(SESSION_COOKIE, "")):
+            if path.startswith("/api/"):
+                return JSONResponse({"error": "Accesso scaduto: entra di nuovo"}, status_code=401)
+            return RedirectResponse("/login", status_code=303)
         return await call_next(request)
+
+    @app.get("/login", include_in_schema=False)
+    def login_page(error: str = ""):
+        if not password:
+            return RedirectResponse("/", status_code=303)
+        return HTMLResponse(login_html(error))
+
+    @app.post("/login", include_in_schema=False)
+    async def login(request: Request):
+        ip = client_ip(request)
+        recent = [t for t in failures.get(ip, []) if t > time.time() - 900]
+        if len(recent) >= 10:
+            return HTMLResponse(login_html("Troppi tentativi: riprova tra 15 minuti."), status_code=429)
+        form = parse_qs((await request.body()).decode("utf-8", "replace"))
+        given = (form.get("password") or [""])[0]
+        if not password or not secrets.compare_digest(given.encode(), password.encode()):
+            failures[ip] = recent + [time.time()]
+            await asyncio.sleep(1)
+            return HTMLResponse(login_html("Password sbagliata."), status_code=401)
+        failures.pop(ip, None)
+        resp = RedirectResponse("/", status_code=303)
+        https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+        resp.set_cookie(SESSION_COOKIE, make_session(), max_age=SESSION_DAYS * 86400, httponly=True,
+                        secure=https, samesite="lax", path="/")
+        return resp
+
+    @app.post("/logout", include_in_schema=False)
+    def logout():
+        resp = RedirectResponse("/login", status_code=303)
+        resp.delete_cookie(SESSION_COOKIE, path="/")
+        return resp
 
     @app.exception_handler(ValueError)
     async def value_error(_, exc: ValueError):
@@ -90,7 +144,7 @@ def create_app(db: DB | None = None, start_worker: bool = True) -> FastAPI:
                                for k, v in providers.PROVIDER_TYPES.items()},
             "system_tags": sorted(merge.SYSTEM_TAGS),
             "suppressed_statuses": list(SUPPRESSED_STATUSES),
-            "settings": {"public_url": db.get_setting("public_url")},
+            "settings": {"public_url": db.get_setting("public_url") or os.environ.get("MAILER_PUBLIC_URL", "")},
             "counts": {
                 "contacts": db.one("SELECT COUNT(*) n FROM contacts")["n"],
                 "sendable": db.one("SELECT COUNT(*) n FROM contacts WHERE status NOT IN (%s)" %
@@ -530,3 +584,18 @@ def page(title: str, body: str) -> str:
     return (f"<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
             f"<title>{title}</title><body style='font-family:system-ui;max-width:520px;margin:15vh auto;padding:0 20px'>"
             f"<h1 style='font-size:22px'>{title}</h1>{body}</body>")
+
+
+def login_html(error: str = "") -> str:
+    err = f'<p class="err">{error}</p>' if error else ""
+    return f"""<!doctype html><html lang="it"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#2457d6"><link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="/static/icon-192.png">
+<title>Accedi · emailFlash</title><link rel="stylesheet" href="/static/app.css"></head>
+<body class="login"><form class="login-box" method="post" action="/login">
+<img src="/static/icon.svg" alt="" width="64" height="64"><h1>emailFlash</h1>
+<input type="text" name="username" value="admin" autocomplete="username" hidden>
+<label class="f" for="pw">Password</label>
+<input id="pw" class="full" type="password" name="password" autocomplete="current-password" autofocus required>
+{err}<button class="primary full" type="submit">Entra</button></form></body></html>"""
