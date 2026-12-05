@@ -398,3 +398,13 @@ def test_segment_is_subgroup_and_campaign_mixes_targets(client, db):
     client.delete(f"/api/groups/{gs['B']}")
     assert client.get(f"/api/campaigns/{camp['id']}").json()["targets"] == [{"type": "group", "id": gs["A"]}]
     assert not client.get("/api/segments").json()
+
+
+def test_sort_by_status(client, db):
+    db.x("UPDATE contacts SET status='blacklisted' WHERE email='anna@example.com'")
+    rows = client.get("/api/contacts", params={"sort": "status"}).json()["contacts"]
+    order = {"confirmed": 0, "unsubscribed": 1, "bounced": 2, "complained": 3, "blacklisted": 4}
+    ranks = [order[c["status"]] for c in rows]
+    assert ranks == sorted(ranks) and ranks[0] == 0 and ranks[-1] == 4
+    rows = client.get("/api/contacts", params={"sort": "status", "desc": "true"}).json()["contacts"]
+    assert [order[c["status"]] for c in rows] == sorted(ranks, reverse=True)

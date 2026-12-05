@@ -230,8 +230,13 @@ def create_app(db: DB | None = None, start_worker: bool = True) -> FastAPI:
                       sort: str = "id", desc: bool = False, group_id: int = 0):
         where, params = where_for(rules, segment_id, q, group_id=group_id)
         per_page = max(1, min(per_page, 500))
-        if sort in ("id", "email", "status", "created_at"):
-            order = f"c.{sort}"
+        if sort.lower() == "status":
+            # by meaning, not alphabet: active first, then the ones that can't be emailed
+            order = ("CASE c.status WHEN 'confirmed' THEN 0 WHEN 'unsubscribed' THEN 1 WHEN 'bounced' THEN 2 "
+                     "WHEN 'complained' THEN 3 WHEN 'blacklisted' THEN 4 ELSE 5 END")
+            oparams = []
+        elif sort.lower() in ("id", "email", "created_at"):
+            order = f"c.{sort.lower()}"
             oparams = []
         elif sort in db.field_keys():
             order, oparams = "json_extract(c.data, ?)", [json_path(sort)]

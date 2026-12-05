@@ -160,7 +160,15 @@ function pickList(title, text, okLabel, sel = 0) {
 }
 
 // ---------------------------------------------------------------- contacts
-const cs = { rules: emptyRules(), q: "", page: 1, items: [], total: 0, showFilter: false, group: 0 };
+// sort choices: fixed ones, then the list's columns (or every field)
+function sortOptions(gid) {
+  const keys = (listKeys(gid) || META.fields.map((f) => f.key)).filter((k) => !["EMAIL", "STATUS"].includes(k));
+  if (cs.sort !== "id" && !["status", "email"].includes(cs.sort) && !keys.includes(cs.sort)) cs.sort = "id";
+  const o = (v, l) => `<option value="${esc(v)}" ${v === cs.sort ? "selected" : ""}>${esc(l)}</option>`;
+  return o("id", "Ordine di arrivo") + o("status", "Stato (attivi prima)") + o("email", "Email")
+    + (keys.length ? `<optgroup label="Colonne">${keys.map((k) => o(k, fieldLabel(k))).join("")}</optgroup>` : "");
+}
+const cs = { rules: emptyRules(), q: "", page: 1, items: [], total: 0, showFilter: false, group: 0, sort: "id", desc: false };
 views.contacts = async (gid) => {
   await loadGroups();
   if (gid !== undefined && +gid !== cs.group) { cs.group = +gid; cs.rules = emptyRules(); cs.q = ""; }
@@ -171,11 +179,15 @@ views.contacts = async (gid) => {
     <div class="row"><input id="cq" class="grow" type="search" placeholder="Cerca…" value="${esc(cs.q)}"><button id="cfbtn">Filtra${cs.rules.rules.length ? ` (${cs.rules.rules.length})` : ""}</button></div>
     <div class="card" id="cfilter" style="margin-top:10px" ${cs.showFilter ? "" : "hidden"}><div id="crules"></div>
       <div class="row" style="margin-top:6px"><button class="small" id="csave">Salva come segmento${g ? ` di ${esc(g.name)}` : ""}</button><span class="spacer"></span>${cs.rules.rules.length ? '<button class="small" id="cclear">Azzera</button>' : ""}</div></div>
+    <div class="row" style="margin-top:8px"><span class="small muted">Ordina per</span><select id="csort" class="grow">${sortOptions(cs.group)}</select>
+      <button class="icon" id="cdir" title="Inverti l'ordine">${cs.desc ? "↓" : "↑"}</button></div>
     <p class="small muted" id="ctotal" style="margin:10px 2px"></p>
     <div class="list" id="clist"></div>
     <div class="row" style="margin-top:12px;justify-content:center"><button id="cmore" hidden>Carica altri</button></div>`;
   rulesEditor($("#crules"), cs.rules, () => { $("#cfbtn").textContent = `Filtra${cs.rules.rules.length ? ` (${cs.rules.rules.length})` : ""}`; reload(); }, listKeys(cs.group));
   $("#cgrp").onchange = (e) => { cs.group = +e.target.value; cs.rules = emptyRules(); cs.page = 1; views.contacts(); };
+  $("#csort").onchange = (e) => { cs.sort = e.target.value; reload(); };
+  $("#cdir").onclick = (e) => { cs.desc = !cs.desc; e.target.textContent = cs.desc ? "↓" : "↑"; reload(); };
   $("#cfbtn").onclick = () => { cs.showFilter = !cs.showFilter; $("#cfilter").hidden = !cs.showFilter; };
   if ($("#cclear")) $("#cclear").onclick = () => { cs.rules = emptyRules(); views.contacts(); };
   let t; $("#cq").oninput = (e) => { cs.q = e.target.value; clearTimeout(t); t = setTimeout(reload, 300); };
@@ -206,7 +218,7 @@ views.contacts = async (gid) => {
   await loadContacts(false);
 };
 const loadContacts = latest(async (current, append) => {
-  const p = new URLSearchParams({ rules: JSON.stringify(cs.rules), q: cs.q, page: cs.page, per_page: 50, group_id: cs.group });
+  const p = new URLSearchParams({ rules: JSON.stringify(cs.rules), q: cs.q, page: cs.page, per_page: 50, group_id: cs.group, sort: cs.sort, desc: cs.desc });
   let d;
   try { d = await api("/api/contacts?" + p); } catch (e) { if (current() && !(e instanceof Stale)) $("#ctotal").innerHTML = `<span class="err">${esc(e.message)}</span>`; return; }
   if (!current()) return;
@@ -220,7 +232,7 @@ const loadContacts = latest(async (current, append) => {
     const keys = cols || META.fields.map((f) => f.key).filter((k) => !["EMAIL", "STATUS"].includes(k) && c.fields[k]).slice(0, 3);
     return keys.map((k) => esc(c.fields[k] || "—")).join(" · ");
   };
-  $("#clist").innerHTML = cs.items.map((c) => `<div class="item" data-id="${c.id}"><div class="main"><div class="t">${esc(c.email)}</div><div class="s">${line(c)}</div></div>${c.status !== "confirmed" ? pill(c.status) : ""}</div>`).join("")
+  $("#clist").innerHTML = cs.items.map((c) => `<div class="item" data-id="${c.id}"><div class="main"><div class="t">${esc(c.email)}</div><div class="s">${line(c)}</div></div>${c.status !== "confirmed" || cs.sort === "status" ? pill(c.status) : ""}</div>`).join("")
     || '<div class="empty">Nessun contatto. Usa ⋯ → Importa CSV.</div>';
   $$("#clist .item").forEach((el) => (el.onclick = () => editContact(+el.dataset.id)));
   $("#cmore").hidden = cs.items.length >= d.total;
