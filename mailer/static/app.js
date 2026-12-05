@@ -124,7 +124,7 @@ const views = {};
 let current = "contacts", refreshTimer = null;
 function go(view, arg) {
   current = view; navToken++; clearInterval(refreshTimer); closeModal();
-  const tab = view === "list" ? "lists" : view;
+  const tab = ["list", "exclusions"].includes(view) ? "lists" : view;
   $$("#nav button").forEach((b) => b.classList.toggle("on", b.dataset.view === tab));
   $("#main").innerHTML = '<p class="muted">Caricamento…</p>';
   window.scrollTo(0, 0);
@@ -214,7 +214,7 @@ views.contacts = async (gid) => {
     { label: "📤  Esporta questi contatti (CSV)", run: () => (location.href = `/api/contacts/export?rules=${encodeURIComponent(JSON.stringify(cs.rules))}&q=${encodeURIComponent(cs.q)}&group_id=${cs.group}`) },
     { label: "✏️  Cambia un campo su questi contatti", run: () => bulkDialog(scope()) },
     { label: "🗑  Elimina questi contatti", danger: true, run: () => bulkDelete(scope()) },
-    { label: "🚫  Lista di esclusione (blacklist, disiscritti)", run: () => { settingsTab = "exclusions"; go("settings"); } },
+    { label: "🚫  Lista di esclusione (blacklist, disiscritti)", run: () => go("exclusions") },
   ]);
   const reload = () => { cs.page = 1; loadContacts(false); };
   await loadContacts(false);
@@ -318,14 +318,16 @@ function bulkDelete(scope) {
 
 // ---------------------------------------------------------------- lists and their segments
 views.lists = async () => {
-  const [, segs] = await Promise.all([loadGroups(), api("/api/segments")]);
+  const [, segs] = await Promise.all([loadGroups(), api("/api/segments"), loadMeta()]);
   const loose = segs.filter((s) => !s.group_id);
   const segItem = (s) => `<div class="item" data-seg="${s.id}"><div class="main"><div class="t">${esc(s.name)}</div><div class="s ${s.error ? "err" : ""}">${esc(s.error || s.description)}</div></div><div class="n">${fmt(s.sendable)}</div></div>`;
   $("#main").innerHTML = `<div class="head"><h1>Liste</h1><button class="primary icon" id="lnew" title="Nuova lista">+</button></div>
     <div class="list">${GROUPS.map((g) => { const n = segs.filter((s) => s.group_id === g.id).length;
       return `<div class="item" data-id="${g.id}"><div class="main"><div class="t">${esc(g.name)}</div><div class="s">${fmt(g.total)} contatti${n ? ` · ${n} segment${n === 1 ? "o" : "i"}` : ""}</div></div><div class="n">›</div></div>`; }).join("")
       || '<div class="empty">Nessuna lista. Una lista è un gruppo di contatti con le sue colonne; dentro ci crei i segmenti.</div>'}</div>
+    <h2>Esclusioni</h2><div class="list"><div class="item" id="lexcl"><div class="main"><div class="t">🚫 Lista di esclusione</div><div class="s">Blacklist, disiscritti e indirizzi da non contattare mai</div></div><div class="n">${fmt(META.counts.excluded)} ›</div></div></div>
     ${loose.length ? `<h2>Segmenti su tutti i contatti</h2><div class="list">${loose.map(segItem).join("")}</div>` : ""}`;
+  $("#lexcl").onclick = () => go("exclusions");
   $("#lnew").onclick = () => guard(async () => {
     const name = prompt("Nome della lista"); if (!name) return;
     const g = await api("/api/groups", { method: "POST", body: { name } }); go("list", g.id);
@@ -611,12 +613,18 @@ function campaignProgress(c, provs) {
 
 // ---------------------------------------------------------------- settings: providers, fields, general
 let settingsTab = "providers";
+// the exclusion list lives under Liste: its own page with a back button
+views.exclusions = async () => {
+  $("#main").innerHTML = `<div class="head"><button class="icon" id="xback">‹</button><h1 class="grow">🚫 Lista di esclusione</h1></div><div id="stab"></div>`;
+  $("#xback").onclick = () => go("lists");
+  await exclusionsTab($("#stab"));
+};
 views.settings = async () => {
   await loadMeta();
   $("#main").innerHTML = `<div class="head"><h1>Impostazioni</h1></div>
-    <div class="seg">${[["providers", "Fornitori"], ["verify", "Verifica"], ["fields", "Campi"], ["exclusions", "Esclusioni"], ["general", "Generale"]].map(([k, l]) => `<button data-t="${k}" class="${k === settingsTab ? "on" : ""}">${l}</button>`).join("")}</div><div id="stab"></div>`;
+    <div class="seg">${[["providers", "Fornitori"], ["verify", "Verifica"], ["fields", "Campi"], ["general", "Generale"]].map(([k, l]) => `<button data-t="${k}" class="${k === settingsTab ? "on" : ""}">${l}</button>`).join("")}</div><div id="stab"></div>`;
   $$(".seg button").forEach((b) => (b.onclick = () => { settingsTab = b.dataset.t; views.settings(); }));
-  await { providers: providersTab, verify: verifyTab, fields: fieldsTab, exclusions: exclusionsTab, general: generalTab }[settingsTab]($("#stab"));
+  await { providers: providersTab, verify: verifyTab, fields: fieldsTab, general: generalTab }[settingsTab]($("#stab"));
 };
 async function providersTab(el) {
   const provs = await api("/api/providers");
@@ -785,7 +793,7 @@ async function exclusionsTab(el) {
   const unexclude = (email, restore) => guard(async () => {
     if (!restore && !confirm(`Togliere ${email} dalla lista? Potrà ricevere di nuovo email se lo reimporti.`)) return;
     await api("/api/exclusions?" + new URLSearchParams({ email, restore }), { method: "DELETE" });
-    toast(restore ? "Ripristinato nei contatti" : "Tolto dalla lista"); await loadMeta(); views.settings();
+    toast(restore ? "Ripristinato nei contatti" : "Tolto dalla lista"); await loadMeta(); views.exclusions();
   });
   const search = latest(async (current) => {
     ex.page = 1;
@@ -805,11 +813,11 @@ async function exclusionsTab(el) {
     const c = prompt(`Spostare ${fmt(n)} contatti nella lista di esclusione? Spariscono dai contatti e dalle liste. Scrivi ESCLUDI per confermare`);
     if (c === null) return;
     const r = await api("/api/exclusions/move", { method: "POST", body: { statuses, confirm: c.trim().toUpperCase() } });
-    toast(`${fmt(r.moved)} contatti spostati`); await loadMeta(); views.settings();
+    toast(`${fmt(r.moved)} contatti spostati`); await loadMeta(); views.exclusions();
   });
   $("#xaddb", el).onclick = () => guard(async () => {
     const r = await api("/api/exclusions", { method: "POST", body: { emails: $("#xadd", el).value } });
-    toast(`${fmt(r.added)} aggiunti${r.invalid ? `, ${fmt(r.invalid)} non validi` : ""}`, !!r.invalid); await loadMeta(); views.settings();
+    toast(`${fmt(r.added)} aggiunti${r.invalid ? `, ${fmt(r.invalid)} non validi` : ""}`, !!r.invalid); await loadMeta(); views.exclusions();
   });
 }
 async function generalTab(el) {
