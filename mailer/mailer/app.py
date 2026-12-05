@@ -420,7 +420,7 @@ def create_app(db: DB | None = None, start_worker: bool = True) -> FastAPI:
     def verify_start(body: dict = Body(...)):
         where, params = verify_scope(body)
         return verify.create_job(db, body.get("service"), where, params, bool(body.get("only_new", True)),
-                                 bool(body.get("mark_invalid", True)))
+                                 body.get("invalid_action", "exclude"))
 
     @app.post("/api/verify/jobs/{jid}/{action}")
     def verify_action(jid: int, action: str):
@@ -437,10 +437,10 @@ def create_app(db: DB | None = None, start_worker: bool = True) -> FastAPI:
 
     @app.post("/api/contacts/{cid}/verify")
     def verify_one(cid: int, body: dict = Body(...)):
-        res = verify.verify_contact(db, cid, body.get("service"), bool(body.get("mark_invalid", True)))
+        res, excluded = verify.verify_contact(db, cid, body.get("service"), body.get("invalid_action", "exclude"))
         if not res.ok:
             raise ValueError(res.error)
-        return {"verdict": verify.VERDICTS[res.verdict], "detail": res.detail, "contact": get_contact(cid)}
+        return {"verdict": verify.VERDICTS[res.verdict], "detail": res.detail, "excluded": excluded}
 
     # ---- exclusion list ------------------------------------------------------------
     @app.get("/api/exclusions")

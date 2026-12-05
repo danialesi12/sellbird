@@ -260,7 +260,7 @@ async function editContact(id) {
     const svc = (await api("/api/verify")).services.find((x) => x.key);
     if (!svc) return toast("Inserisci prima una chiave API in Impostazioni → Verifica", true);
     $("#vfy", box).disabled = true; $("#vfy", box).textContent = "…";
-    try { const r = await api(`/api/contacts/${id}/verify`, { method: "POST", body: { service: svc.type } }); toast(`${c.email}: ${r.verdict} (${r.detail})`); closeModal(); await loadMeta(); loadContacts(false); }
+    try { const r = await api(`/api/contacts/${id}/verify`, { method: "POST", body: { service: svc.type } }); toast(`${c.email}: ${r.verdict} (${r.detail})${r.excluded ? " → spostato nella lista di esclusione" : ""}`); closeModal(); await loadMeta(); loadContacts(false); }
     finally { if ($("#vfy", box)) { $("#vfy", box).disabled = false; $("#vfy", box).textContent = "✅ Verifica"; } }
   });
   if ($("#moreb", box)) $("#moreb", box).onclick = (e) => { $("#moref", box).hidden = false; e.target.remove(); };
@@ -718,12 +718,16 @@ async function verifyDialog(scope) {
     <label class="f">Servizio</label><select id="vs" class="full">${ready.map((x) => `<option value="${x.type}">${esc(x.label)}</option>`).join("")}</select>
     <div class="checks" style="margin-top:8px">
       <label><input type="checkbox" id="vnew" checked> Solo quelli mai verificati <span class="n" style="margin-left:auto">${fmt(est.new)}</span></label>
-      <label><input type="checkbox" id="vmark" checked> <span>Segna come <b>non valida</b> chi non passa (così non riceve email)</span></label></div>
+      </div>
+    <label class="f">Chi risulta non valido</label><select id="vact" class="full">
+      <option value="exclude">va nella lista di esclusione (consigliato)</option>
+      <option value="mark">resta nei contatti come “non valida” (non riceve email)</option>
+      <option value="none">nessuna azione, salva solo il risultato</option></select>
     <p id="vcount" style="margin:12px 0 0"></p>${footer("Avvia la verifica")}`);
   const count = () => { const n = $("#vnew", box).checked ? est.new : est.all; $("#vcount", box).innerHTML = `<b>${fmt(n)}</b> indirizzi da verificare = circa <b>${fmt(n)}</b> crediti`; };
   $("#vnew", box).onchange = count; count();
   $("#ok", box).onclick = () => guard(async () => {
-    await api("/api/verify/jobs", { method: "POST", body: { ...scope, service: $("#vs", box).value, only_new: $("#vnew", box).checked, mark_invalid: $("#vmark", box).checked } });
+    await api("/api/verify/jobs", { method: "POST", body: { ...scope, service: $("#vs", box).value, only_new: $("#vnew", box).checked, invalid_action: $("#vact", box).value } });
     closeModal(); toast("Verifica avviata"); settingsTab = "verify"; go("settings");
   });
 }
@@ -733,7 +737,7 @@ async function verifyTab(el) {
     + `<div><b>${fmt(d.contacts[""])}</b><span>da verificare</span></div>`;
   const jobs = d.jobs.map((j) => {
     const pct = j.total ? Math.round((100 * j.done) / j.total) : 100;
-    const c = Object.entries(j.counts).map(([k, n]) => `<span class="pill ${VERDICT_CLASS[k] || "failed"}">${esc(d.verdicts[k] || "errori")} ${fmt(n)}</span>`).join(" ");
+    const c = Object.entries(j.counts).map(([k, n]) => `<span class="pill ${VERDICT_CLASS[k] || "failed"}">${esc(k === "excluded" ? "→ esclusi" : d.verdicts[k] || "errori")} ${fmt(n)}</span>`).join(" ");
     return `<div class="card"><div class="row"><b class="grow">${esc(j.label)} · ${fmt(j.done)} / ${fmt(j.total)}</b>${pill(j.status === "running" ? "sending" : j.status)}</div>
       <div class="bar"><span style="width:${pct}%"></span></div><div class="row small">${c || '<span class="muted">nessun risultato ancora</span>'}</div>
       ${j.last_error ? `<p class="err small">${esc(j.last_error)}</p>` : ""}
@@ -768,7 +772,7 @@ const ex = { q: "", page: 1 };
 async function exclusionsTab(el) {
   const d = await api("/api/exclusions?" + new URLSearchParams({ q: ex.q, page: 1, per_page: 50 }));
   const kinds = [["blacklisted", "Blacklist"], ["unsubscribed", "Disiscritti"], ["bounced", "Bounce"], ["complained", "Spam"], ["invalid", "Non valide"]];
-  const pre = ["blacklisted", "unsubscribed"];
+  const pre = ["blacklisted", "unsubscribed", "invalid"];
   el.innerHTML = `<p class="small muted">Gli indirizzi qui non sono più contatti: non ricevono email e un nuovo import non li fa tornare. Puoi sempre ripristinarli.</p>
     <div class="card"><b>Sposta qui dai contatti</b>
       <div class="checks">${kinds.map(([k, l]) => `<label><input type="checkbox" data-s="${k}" ${pre.includes(k) && d.movable[k] ? "checked" : ""} ${d.movable[k] ? "" : "disabled"}> ${l} <span class="n" style="margin-left:auto">${fmt(d.movable[k])}</span></label>`).join("")}</div>

@@ -158,7 +158,13 @@ def ensure_fields(db: DB) -> None:
             db.add_field(key, label, type_)
 
 
-def save_result(db: DB, contact_id: int, res: Check, mark_invalid: bool) -> None:
+# what happens to an address that fails: moved to the exclusion list, marked 'invalid', or left alone
+INVALID_ACTIONS = ("exclude", "mark", "none")
+
+
+def save_result(db: DB, contact_id: int, res: Check, invalid_action: str) -> bool:
+    """Save the verdict on the contact. Returns True if the contact was moved to the exclusion list."""
+    mark_invalid = invalid_action in ("mark", "exclude")
     with db.lock:
         row = db.conn.execute("SELECT data, status FROM contacts WHERE id=?", (contact_id,)).fetchone()
         if not row:
@@ -171,17 +177,22 @@ def save_result(db: DB, contact_id: int, res: Check, mark_invalid: bool) -> None
         db.conn.execute("UPDATE contacts SET data=?, status=?, updated_at=? WHERE id=?",
                         (json.dumps(data, ensure_ascii=False), status, now(), contact_id))
         db.conn.commit()
+    if invalid_action == "exclude" and status == "invalid":
+        db.exclude_contacts("c.id = ?", [contact_id])
+        return True
+    return False
 
 
-def verify_contact(db: DB, contact_id: int, service: str, mark_invalid: bool = True) -> Check:
+def verify_contact(db: DB, contact_id: int, service: str, invalid_action: str = "exclude") -> tuple[Check, bool]:
     row = db.one("SELECT email FROM contacts WHERE id=?", (contact_id,))
     if not row:
         raise KeyError(contact_id)
     res = check(service, get_key(db, service), row["email"])
+    excluded = False
     if res.ok:
         ensure_fields(db)
-        save_result(db, contact_id, res, mark_invalid)
-    return res
+        excluded = save_result(db, contact_id, res, invalid_action)
+    return res, excluded
 
 
 # ---- jobs -------------------------------------------------------------------------
@@ -193,7 +204,9 @@ def scope_sql(where: str, only_new: bool) -> str:
     return sql
 
 
-def create_job(db: DB, service: str, where: str, params: list, only_new: bool, mark_invalid: bool) -> dict:
+def create_job(db: DB, service: str, where: str, params: list, only_new: bool, invalid_action: str = "exclude") -> dict:
+    if invalid_action not in INVALID_ACTIONS:
+        raise ValueError("Scelta non valida per gli indirizzi non validi")
     if service not in SERVICES:
         raise ValueError("Scegli un servizio di verifica")
     if not get_key(db, service):
@@ -204,7 +217,7 @@ def create_job(db: DB, service: str, where: str, params: list, only_new: bool, m
     with db.lock:
         cur = db.conn.execute(
             "INSERT INTO verify_jobs(service, status, options, counts, created_at) VALUES(?,?,?,?,?)",
-            (service, "running", json.dumps({"only_new": only_new, "mark_invalid": mark_invalid}), "{}", now()))
+            (service, "running", json.dumps({"only_new": only_new, "invalid_action": invalid_action}), "{}", now()))
         jid = cur.lastrowid
         db.conn.execute(f"INSERT OR IGNORE INTO verify_items(job_id, contact_id) "
                         f"SELECT ?, c.id FROM contacts c WHERE {scope_sql(where, only_new)}", [jid, *params])
@@ -287,7 +300,8 @@ class VerifyWorker:
         stop_error = None
         for i, res in zip(items, results):
             if res.ok:
-                save_result(self.db, i["contact_id"], res, opts.get("mark_invalid", True))
+                if save_result(self.db, i["contact_id"], res, opts.get("invalid_action", "exclude")):
+                    counts["excluded"] = counts.get("excluded", 0) + 1
                 self.mark(jid, i["contact_id"], "done")
                 counts[res.verdict] = counts.get(res.verdict, 0) + 1
             elif res.stop:

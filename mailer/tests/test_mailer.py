@@ -519,16 +519,26 @@ def test_verify_job(client, db):
     assert calls[0] == ("millionverifier", "secret-key-1234")
     c1 = db.get_contact(db.one("SELECT id FROM contacts WHERE email='v1@example.com'")["id"])
     assert c1["fields"]["VERIFICA"] == "valida" and c1["status"] == "confirmed"
-    c2 = db.one("SELECT status FROM contacts WHERE email='v2@example.com'")
-    assert c2["status"] == "invalid"  # never emailed
+    # invalid ones go to the exclusion list, with their verdict
+    assert not db.one("SELECT 1 FROM contacts WHERE email='v2@example.com'")
+    ex = db.one("SELECT status, data FROM exclusions WHERE email='v2@example.com'")
+    assert ex["status"] == "invalid" and "non valida" in ex["data"]
     # resume after topping up credits
     verdicts["v3@example.com"] = verify.Check(verdict="risky", detail="catch_all")
     client.post(f"/api/verify/jobs/{j['id']}/resume")
     w.tick(); w.tick()
     j = client.get("/api/verify").json()["jobs"][0]
-    assert j["status"] == "done" and j["counts"] == {"valid": 1, "invalid": 1, "risky": 1}
+    assert j["status"] == "done" and j["counts"] == {"valid": 1, "invalid": 1, "excluded": 1, "risky": 1}
     # only unverified ones are picked next time
     assert client.post("/api/verify/estimate", json={"group_id": g["id"]}).json() == {"all": 2, "new": 0}
+    # option: keep them as contacts marked 'invalid'
+    client.post("/api/contacts", json={"fields": {"EMAIL": "v4@example.com"}})
+    job2 = client.post("/api/verify/jobs", json={"service": "millionverifier", "invalid_action": "mark",
+                                                 "q": "v4@"}).json()
+    verdicts["v4@example.com"] = verify.Check(verdict="invalid", detail="invalid")
+    w.tick(); w.tick()
+    assert db.one("SELECT status FROM contacts WHERE email='v4@example.com'")["status"] == "invalid"
+    assert client.get("/api/exclusions").json()["movable"]["invalid"] == 1
     # segment on the result
     seg = {"match": "all", "rules": [{"field": "VERIFICA", "op": "eq", "value": "rischiosa"}]}
     assert client.post("/api/segments/preview", json={"rules": seg}).json()["total"] == 1
