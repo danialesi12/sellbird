@@ -408,3 +408,33 @@ def test_sort_by_status(client, db):
     assert ranks == sorted(ranks) and ranks[0] == 0 and ranks[-1] == 4
     rows = client.get("/api/contacts", params={"sort": "status", "desc": "true"}).json()["contacts"]
     assert [order[c["status"]] for c in rows] == sorted(ranks, reverse=True)
+
+
+def test_exclusion_list(client, db):
+    client.post("/api/contacts/import?group_name=L", content=b"EMAIL,FNAME\nx1@example.com,Uno\nx2@example.com,Due\n")
+    x1 = db.one("SELECT id FROM contacts WHERE email='x1@example.com'")["id"]
+    db.x("UPDATE contacts SET status='blacklisted' WHERE email='x1@example.com'")
+    db.x("UPDATE contacts SET status='unsubscribed' WHERE email='x2@example.com'")
+    before = {r["status"]: r["n"] for r in db.q("SELECT status, COUNT(*) n FROM contacts GROUP BY status")}
+    info = client.get("/api/exclusions").json()
+    assert info["movable"]["blacklisted"] == before["blacklisted"]
+    body = {"statuses": ["blacklisted", "unsubscribed"]}
+    assert client.post("/api/exclusions/move", json=body).status_code == 400  # needs ESCLUDI
+    moved = client.post("/api/exclusions/move", json={**body, "confirm": "ESCLUDI"}).json()["moved"]
+    assert moved == before["blacklisted"] + before["unsubscribed"]
+    assert not db.q("SELECT 1 FROM contacts WHERE status IN ('blacklisted','unsubscribed')")
+    assert not db.q("SELECT 1 FROM group_members WHERE contact_id=?", (x1,))
+    # a re-import can't bring them back
+    r = client.post("/api/contacts/import", content=b"EMAIL,FNAME\nX1@example.com,Uno\nnew9@example.com,Nove\n").json()
+    assert r["excluded"] == 1 and r["created"] == 1
+    assert client.post("/api/contacts", json={"fields": {"EMAIL": "x2@example.com"}}).status_code == 400
+    # adding by hand moves an existing contact too
+    assert client.post("/api/exclusions", json={"emails": "new9@example.com, bad-address\n z@example.com"}).json() == \
+        {"added": 2, "invalid": 1}
+    assert not db.one("SELECT 1 FROM contacts WHERE email='new9@example.com'")
+    # restore: same id, same data, same lists
+    assert client.delete("/api/exclusions", params={"email": "x1@example.com"}).json()["restored"]
+    c = db.one("SELECT * FROM contacts WHERE email='x1@example.com'")
+    assert c["id"] == x1 and c["status"] == "blacklisted" and "Uno" in c["data"]
+    assert db.contact_groups(x1)
+    assert client.get("/api/exclusions/export").text.count("@") == client.get("/api/exclusions").json()["total"]

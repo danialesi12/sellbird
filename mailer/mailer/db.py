@@ -103,6 +103,14 @@ CREATE TABLE IF NOT EXISTS group_members (
     PRIMARY KEY (group_id, contact_id)
 );
 CREATE INDEX IF NOT EXISTS idx_group_members_contact ON group_members(contact_id);
+CREATE TABLE IF NOT EXISTS exclusions (
+    email TEXT PRIMARY KEY COLLATE NOCASE,
+    status TEXT NOT NULL DEFAULT 'blacklisted',
+    contact_id INTEGER,
+    data TEXT,
+    groups TEXT NOT NULL DEFAULT '[]',
+    added_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS group_fields (
     group_id INTEGER NOT NULL,
     field_key TEXT NOT NULL,
@@ -121,6 +129,10 @@ def normalize_key(raw: str) -> str:
     if key and key[0].isdigit():
         key = "F_" + key
     return key[:64]
+
+
+class Excluded(ValueError):
+    """The address is on the exclusion list: it can't be added or imported."""
 
 
 class DB:
@@ -248,6 +260,8 @@ class DB:
         email = vals.pop("EMAIL", "").strip().lower()
         if not EMAIL_RE.match(email):
             raise ValueError(f"Email non valida: {email!r}")
+        if self.is_excluded(email):
+            raise Excluded(f"{email} è nella lista di esclusione")
         status = vals.pop("STATUS", "").strip().lower()
         unknown = set(vals) - known
         if unknown:
@@ -298,6 +312,65 @@ class DB:
     def delete_contact(self, cid: int) -> None:
         self.x("DELETE FROM contacts WHERE id=?", (cid,))
         self.x("DELETE FROM group_members WHERE contact_id=?", (cid,))
+
+    # ---- exclusion list: addresses that are never contacts again ---------------
+    def is_excluded(self, email: str) -> bool:
+        return self.one("SELECT 1 FROM exclusions WHERE email=?", (email.strip().lower(),)) is not None
+
+    def exclude_contacts(self, where_sql: str, params: list, status: str | None = None) -> int:
+        """Move matching contacts to the exclusion list (their data is kept so they can be restored)."""
+        with self.lock:
+            rows = self.conn.execute(f"SELECT * FROM contacts c WHERE {where_sql}", params).fetchall()
+            for r in rows:
+                groups = [g["group_id"] for g in self.conn.execute(
+                    "SELECT group_id FROM group_members WHERE contact_id=?", (r["id"],))]
+                self.conn.execute("INSERT OR REPLACE INTO exclusions(email, status, contact_id, data, groups, added_at) "
+                                  "VALUES(?,?,?,?,?,?)", (r["email"], status or r["status"], r["id"], r["data"],
+                                                          json.dumps(groups), now()))
+                self.conn.execute("DELETE FROM group_members WHERE contact_id=?", (r["id"],))
+                self.conn.execute("DELETE FROM contacts WHERE id=?", (r["id"],))
+            self.conn.commit()
+        return len(rows)
+
+    def add_exclusions(self, emails, status: str = "blacklisted") -> dict:
+        """Exclude addresses typed or pasted by hand; existing contacts are moved."""
+        added = invalid = 0
+        for e in emails:
+            e = e.strip().strip("<>,;").lower()
+            if not e:
+                continue
+            if not EMAIL_RE.match(e):
+                invalid += 1
+                continue
+            if self.one("SELECT id FROM contacts WHERE email=?", (e,)):
+                added += self.exclude_contacts("c.email = ?", [e], status)
+            elif not self.is_excluded(e):
+                self.x("INSERT INTO exclusions(email, status, added_at) VALUES(?,?,?)", (e, status, now()))
+                added += 1
+        return {"added": added, "invalid": invalid}
+
+    def remove_exclusion(self, email: str, restore: bool = True) -> bool:
+        """Take an address off the list; with restore, it comes back as the same contact, with its lists."""
+        row = self.one("SELECT * FROM exclusions WHERE email=?", (email.strip().lower(),))
+        if not row:
+            raise KeyError(email)
+        with self.lock:
+            self.conn.execute("DELETE FROM exclusions WHERE email=?", (row["email"],))
+            restored = False
+            if restore and row["data"] is not None and \
+                    not self.conn.execute("SELECT 1 FROM contacts WHERE email=?", (row["email"],)).fetchone():
+                taken = row["contact_id"] and self.conn.execute(
+                    "SELECT 1 FROM contacts WHERE id=?", (row["contact_id"],)).fetchone()
+                cur = self.conn.execute(
+                    "INSERT INTO contacts(id, email, status, data, created_at, updated_at) VALUES(?,?,?,?,?,?)",
+                    (None if taken else row["contact_id"], row["email"], row["status"], row["data"], now(), now()))
+                valid = {g["id"] for g in self.conn.execute("SELECT id FROM groups")}
+                for gid in set(json.loads(row["groups"] or "[]")) & valid:
+                    self.conn.execute("INSERT OR IGNORE INTO group_members(group_id, contact_id, added_at) "
+                                      "VALUES(?,?,?)", (gid, cur.lastrowid, now()))
+                restored = True
+            self.conn.commit()
+        return restored
 
     def bulk_set(self, ids_sql: str, params: list, key: str, value: str) -> int:
         """Set one field on every contact matched by a contact-id subquery."""
@@ -467,7 +540,7 @@ class DB:
         if group_id is not None:
             self.group(group_id)
             self.add_group_fields(group_id, list(col_to_key.values()))
-        created = updated = invalid = 0
+        created = updated = invalid = excluded = 0
         errors = []
         with self.lock:
             for i, r in enumerate(rows, start=2):
@@ -479,12 +552,14 @@ class DB:
                     if group_id is not None:
                         self.conn.execute("INSERT OR IGNORE INTO group_members(group_id, contact_id, added_at) "
                                           "VALUES(?,?,?)", (group_id, cid, now()))
+                except Excluded:
+                    excluded += 1
                 except ValueError as e:
                     invalid += 1
                     if len(errors) < 20:
                         errors.append(f"riga {i}: {e}")
             self.conn.commit()
-        return {"rows": len(rows), "created": created, "updated": updated, "invalid": invalid,
+        return {"rows": len(rows), "created": created, "updated": updated, "invalid": invalid, "excluded": excluded,
                 "created_fields": created_fields, "errors": errors}
 
     def export_csv(self, where_sql: str = "1=1", params: list | None = None) -> str:

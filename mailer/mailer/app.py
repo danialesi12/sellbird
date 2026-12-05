@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import csv
 import hashlib
 import hmac
 import json
+import re
+import io
 import os
 import secrets
 import time
@@ -156,6 +159,7 @@ def create_app(db: DB | None = None, start_worker: bool = True) -> FastAPI:
             "settings": {"public_url": db.get_setting("public_url") or os.environ.get("MAILER_PUBLIC_URL", "")},
             "counts": {
                 "contacts": db.one("SELECT COUNT(*) n FROM contacts")["n"],
+                "excluded": db.one("SELECT COUNT(*) n FROM exclusions")["n"],
                 "sendable": db.one("SELECT COUNT(*) n FROM contacts WHERE status NOT IN (%s)" %
                                    ",".join("?" * len(SUPPRESSED_STATUSES)), SUPPRESSED_STATUSES)["n"],
             },
@@ -366,6 +370,50 @@ def create_app(db: DB | None = None, start_worker: bool = True) -> FastAPI:
             where, params = where_for(body.get("rules"), body.get("segment_id"), body.get("q", ""), group_id=body.get("from_group_id"))
             n = db.remove_from_group(gid, f"SELECT c.id FROM contacts c WHERE {where}", params)
         return {"removed": n, "group": db.group(gid)}
+
+    # ---- exclusion list ------------------------------------------------------------
+    @app.get("/api/exclusions")
+    def list_exclusions(q: str = "", page: int = 1, per_page: int = 50):
+        where, params = ("email LIKE ?", [f"%{q}%"]) if q else ("1", [])
+        total = db.one(f"SELECT COUNT(*) n FROM exclusions WHERE {where}", params)["n"]
+        rows = db.q(f"SELECT email, status, added_at, data IS NOT NULL AS restorable FROM exclusions WHERE {where} "
+                    f"ORDER BY added_at DESC, email LIMIT ? OFFSET ?",
+                    [*params, max(1, min(per_page, 500)), (max(page, 1) - 1) * per_page])
+        movable = {r["status"]: r["n"] for r in db.q(
+            "SELECT status, COUNT(*) n FROM contacts WHERE status IN (%s) GROUP BY status"
+            % ",".join("?" * len(SUPPRESSED_STATUSES)), SUPPRESSED_STATUSES)}
+        return {"total": total, "items": [dict(r) for r in rows], "movable": movable}
+
+    @app.post("/api/exclusions/move")
+    def move_to_exclusions(body: dict = Body(...)):
+        """Move every contact with the chosen statuses (blacklist, unsubscribed...) to the exclusion list."""
+        statuses = [s for s in body.get("statuses") or [] if s in SUPPRESSED_STATUSES]
+        if not statuses:
+            raise ValueError("Scegli almeno uno stato")
+        if body.get("confirm") != "ESCLUDI":
+            raise ValueError("Conferma scrivendo ESCLUDI")
+        n = db.exclude_contacts("c.status IN (%s)" % ",".join("?" * len(statuses)), statuses)
+        return {"moved": n}
+
+    @app.post("/api/exclusions")
+    def add_exclusions(body: dict = Body(...)):
+        raw = body.get("emails") or ""
+        emails = raw if isinstance(raw, list) else re.split(r"[\s,;]+", raw)
+        return db.add_exclusions(emails)
+
+    @app.delete("/api/exclusions")
+    def remove_exclusion(email: str, restore: bool = True):
+        return {"restored": db.remove_exclusion(email, restore)}
+
+    @app.get("/api/exclusions/export")
+    def export_exclusions():
+        out = io.StringIO()
+        w = csv.writer(out)
+        w.writerow(["EMAIL", "STATUS", "ADDED_AT"])
+        for r in db.q("SELECT email, status, added_at FROM exclusions ORDER BY email"):
+            w.writerow([r["email"], r["status"], r["added_at"]])
+        return Response(out.getvalue(), media_type="text/csv",
+                        headers={"Content-Disposition": 'attachment; filename="esclusioni.csv"'})
 
     # ---- segments ----------------------------------------------------------------
     def seg_out(r):
