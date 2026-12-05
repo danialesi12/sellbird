@@ -438,3 +438,97 @@ def test_exclusion_list(client, db):
     assert c["id"] == x1 and c["status"] == "blacklisted" and "Uno" in c["data"]
     assert db.contact_groups(x1)
     assert client.get("/api/exclusions/export").text.count("@") == client.get("/api/exclusions").json()["total"]
+
+
+# ---- email verification
+import httpx
+from mailer import verify
+
+
+def mock_client(handler):
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def test_millionverifier_parsing():
+    # bodies as returned by MillionVerifier's own demo keys
+    def answer(body, code=200):
+        return mock_client(lambda req: httpx.Response(code, json=body))
+    base = {"email": "a@example.com", "free": False, "role": False, "didyoumean": "", "credits": 9, "error": "",
+            "livemode": True}
+    r = verify.check("millionverifier", "k", "a@example.com",
+                     answer({**base, "result": "ok", "resultcode": 1, "subresult": "ok"}))
+    assert (r.verdict, r.detail, r.credits) == ("valid", "ok", 9)
+    r = verify.check("millionverifier", "k", "a@example.com",
+                     answer({**base, "result": "invalid", "resultcode": 6, "subresult": "no_mailbox"}))
+    assert (r.verdict, r.detail) == ("invalid", "invalid/no_mailbox")
+    r = verify.check("millionverifier", "k", "a@example.com", answer({**base, "result": "catch_all", "subresult": "ok"}))
+    assert r.verdict == "risky"
+    r = verify.check("millionverifier", "k", "a@example.com", answer({**base, "result": "disposable"}))
+    assert r.verdict == "invalid"
+    r = verify.check("millionverifier", "k", "a@example.com", answer({**base, "result": "", "resultcode": 4,
+                                                                      "error": "Insufficient credits"}))
+    assert r.stop and not r.ok
+    r = verify.check("millionverifier", "k", "a@example.com", answer({**base, "result": "", "error": "Internal error"}))
+    assert r.retry and not r.stop
+    assert verify.check("millionverifier", "k", "a@example.com", answer({}, 503)).retry
+
+
+def test_emaillistvalidation_parsing():
+    seen = {}
+
+    def handler(req):
+        seen.update(dict(req.url.params))
+        return httpx.Response(200, json={"Result": "undeliverable", "Reason": "email_disabled", "Role": False,
+                                         "Free": False, "Disposable": False, "Spamtrap": False, "Did_you_mean": None})
+    r = verify.check("emaillistvalidation", "k1", "b@example.com", mock_client(handler))
+    assert seen == {"secret": "k1", "email": "b@example.com"}
+    assert (r.verdict, r.detail) == ("invalid", "undeliverable/email_disabled")
+    r = verify.check("emaillistvalidation", "k1", "b@example.com",
+                     mock_client(lambda req: httpx.Response(200, json={"Result": "deliverable", "Reason": "accepted_email"})))
+    assert r.verdict == "valid"
+    r = verify.check("emaillistvalidation", "k1", "b@example.com",
+                     mock_client(lambda req: httpx.Response(200, json={"Result": "risky", "Spamtrap": True})))
+    assert r.verdict == "invalid"
+    assert verify.check("emaillistvalidation", "bad", "b@example.com",
+                        mock_client(lambda req: httpx.Response(404, text="<html>Not Found</html>"))).stop
+
+
+def test_verify_job(client, db):
+    client.post("/api/contacts/import?group_name=V",
+                content=b"EMAIL\nv1@example.com\nv2@example.com\nv3@example.com\n")
+    g = next(x for x in client.get("/api/groups").json() if x["name"] == "V")
+    assert client.post("/api/verify/jobs", json={"service": "millionverifier", "group_id": g["id"]}).status_code == 400
+    client.put("/api/verify/keys", json={"service": "millionverifier", "api_key": "secret-key-1234"})
+    info = client.get("/api/verify").json()
+    assert next(s for s in info["services"] if s["type"] == "millionverifier")["key"] == "••••1234"
+    assert "secret" not in str(info)
+    assert client.post("/api/verify/estimate", json={"group_id": g["id"]}).json() == {"all": 3, "new": 3}
+    job = client.post("/api/verify/jobs", json={"service": "millionverifier", "group_id": g["id"]}).json()
+    assert job["total"] == 3 and job["status"] == "running"
+    verdicts = {"v1@example.com": verify.Check(verdict="valid", detail="ok"),
+                "v2@example.com": verify.Check(verdict="invalid", detail="invalid/no_mailbox")}
+    calls = []
+
+    def fake(service, key, email, client=None):
+        calls.append((service, key))
+        return verdicts.get(email) or verify.Check(error="Insufficient credits", stop=True)
+    w = verify.VerifyWorker(db, check_fn=fake)
+    w.tick()
+    j = client.get("/api/verify").json()["jobs"][0]
+    assert j["status"] == "paused" and "credits" in j["last_error"] and j["done"] == 2
+    assert calls[0] == ("millionverifier", "secret-key-1234")
+    c1 = db.get_contact(db.one("SELECT id FROM contacts WHERE email='v1@example.com'")["id"])
+    assert c1["fields"]["VERIFICA"] == "valida" and c1["status"] == "confirmed"
+    c2 = db.one("SELECT status FROM contacts WHERE email='v2@example.com'")
+    assert c2["status"] == "invalid"  # never emailed
+    # resume after topping up credits
+    verdicts["v3@example.com"] = verify.Check(verdict="risky", detail="catch_all")
+    client.post(f"/api/verify/jobs/{j['id']}/resume")
+    w.tick(); w.tick()
+    j = client.get("/api/verify").json()["jobs"][0]
+    assert j["status"] == "done" and j["counts"] == {"valid": 1, "invalid": 1, "risky": 1}
+    # only unverified ones are picked next time
+    assert client.post("/api/verify/estimate", json={"group_id": g["id"]}).json() == {"all": 2, "new": 0}
+    # segment on the result
+    seg = {"match": "all", "rules": [{"field": "VERIFICA", "op": "eq", "value": "rischiosa"}]}
+    assert client.post("/api/segments/preview", json={"rules": seg}).json()["total"] == 1

@@ -24,7 +24,7 @@ FIELD_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 FIELD_TYPES = ("text", "number", "date", "boolean")
 
 # Contacts with these statuses are never emailed, whatever the segment says.
-SUPPRESSED_STATUSES = ("unsubscribed", "blacklisted", "bounced", "complained")
+SUPPRESSED_STATUSES = ("unsubscribed", "blacklisted", "bounced", "complained", "invalid")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 SCHEMA = """
@@ -103,6 +103,26 @@ CREATE TABLE IF NOT EXISTS group_members (
     PRIMARY KEY (group_id, contact_id)
 );
 CREATE INDEX IF NOT EXISTS idx_group_members_contact ON group_members(contact_id);
+CREATE TABLE IF NOT EXISTS verify_jobs (
+    id INTEGER PRIMARY KEY,
+    service TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'running',
+    total INTEGER NOT NULL DEFAULT 0,
+    counts TEXT NOT NULL DEFAULT '{}',
+    options TEXT NOT NULL DEFAULT '{}',
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    finished_at TEXT
+);
+CREATE TABLE IF NOT EXISTS verify_items (
+    job_id INTEGER NOT NULL,
+    contact_id INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    PRIMARY KEY (job_id, contact_id)
+);
+CREATE INDEX IF NOT EXISTS idx_verify_items ON verify_items(job_id, status);
 CREATE TABLE IF NOT EXISTS exclusions (
     email TEXT PRIMARY KEY COLLATE NOCASE,
     status TEXT NOT NULL DEFAULT 'blacklisted',

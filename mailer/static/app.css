@@ -51,7 +51,7 @@ button:disabled{opacity:.5;cursor:not-allowed}
 .pill.confirmed,.pill.sent,.pill.done{background:#e2f3ea;color:var(--ok)}
 .pill.sending{background:#e3ebff;color:var(--acc)}
 .pill.paused,.pill.pending,.pill.draft{background:#fff1dc;color:var(--warn)}
-.pill.unsubscribed,.pill.blacklisted,.pill.failed,.pill.cancelled,.pill.bounced,.pill.complained{background:#fbe5e3;color:var(--bad)}
+.pill.unsubscribed,.pill.blacklisted,.pill.invalid,.pill.failed,.pill.cancelled,.pill.bounced,.pill.complained{background:#fbe5e3;color:var(--bad)}
 .muted{color:var(--mut)}
 .small{font-size:13px}
 .err{color:var(--bad)}
@@ -82,7 +82,7 @@ code{background:var(--soft);padding:1px 5px;border-radius:5px;font-size:13px}
 .seg{display:flex;background:var(--soft);border-radius:10px;padding:3px;margin-bottom:14px}
 .seg button{flex:1;border:0;background:none;min-height:36px}
 .seg button.on{background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.1);font-weight:600}
-.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;text-align:center}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(64px,1fr));gap:8px;text-align:center}
 .stats b{display:block;font-size:20px}
 .stats span{font-size:12px;color:var(--mut)}
 .actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
@@ -103,3 +103,5 @@ body.login{padding:0;min-height:100vh;display:flex;align-items:center;justify-co
 .checks code{margin-left:auto}
 .actions.two{display:grid;grid-template-columns:1fr 1fr}
 .actions.two .primary{margin-left:0}
+.seg{overflow-x:auto;scrollbar-width:none}
+.seg button{flex:1 0 auto;padding:0 12px}

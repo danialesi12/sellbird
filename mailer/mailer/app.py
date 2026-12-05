@@ -18,7 +18,7 @@ from urllib.parse import parse_qs
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 
-from . import merge, providers, segments, sender
+from . import merge, providers, segments, sender, verify
 from .db import DB, SUPPRESSED_STATUSES, json_path, now
 
 STATIC = Path(__file__).resolve().parent.parent / "static"
@@ -32,16 +32,20 @@ def create_app(db: DB | None = None, start_worker: bool = True) -> FastAPI:
     app.state.db = db
     worker = sender.Worker(db)
     app.state.worker = worker
+    verifier = verify.VerifyWorker(db)
+    app.state.verifier = verifier
     password = os.environ.get("MAILER_PASSWORD", "")
 
     if start_worker:
         @app.on_event("startup")
         def _start():
             worker.start()
+            verifier.start()
 
         @app.on_event("shutdown")
         def _stop():
             worker.stop()
+            verifier.stop()
 
     # ---- login -------------------------------------------------------------------
     # With MAILER_PASSWORD set, every page needs a signed session cookie from /login.
@@ -370,6 +374,73 @@ def create_app(db: DB | None = None, start_worker: bool = True) -> FastAPI:
             where, params = where_for(body.get("rules"), body.get("segment_id"), body.get("q", ""), group_id=body.get("from_group_id"))
             n = db.remove_from_group(gid, f"SELECT c.id FROM contacts c WHERE {where}", params)
         return {"removed": n, "group": db.group(gid)}
+
+    # ---- email verification --------------------------------------------------------
+    @app.get("/api/verify")
+    def verify_info():
+        services = [{"type": k, **v, "key": verify.masked(verify.get_key(db, k))} for k, v in verify.SERVICES.items()]
+        jobs = [verify.job(db, r["id"]) for r in db.q("SELECT id FROM verify_jobs ORDER BY id DESC LIMIT 10")]
+        counts = {r["v"]: r["n"] for r in db.q(
+            f"SELECT COALESCE(json_extract(data, '{json_path('VERIFICA')}'), '') v, COUNT(*) n FROM contacts GROUP BY v")}
+        return {"services": services, "jobs": jobs, "verdicts": verify.VERDICTS, "contacts": counts}
+
+    @app.put("/api/verify/keys")
+    def verify_key(body: dict = Body(...)):
+        service, key = body.get("service"), (body.get("api_key") or "").strip()
+        if service not in verify.SERVICES:
+            raise ValueError("Servizio sconosciuto")
+        if not key.startswith("••••"):  # the masked value means "keep the saved key"
+            db.set_setting(f"verify_key_{service}", key)
+        return {"key": verify.masked(verify.get_key(db, service))}
+
+    @app.post("/api/verify/test")
+    def verify_test(body: dict = Body(...)):
+        """Check one address without saving anything (tries the key)."""
+        service = body.get("service")
+        res = verify.check(service, verify.get_key(db, service), (body.get("email") or "").strip())
+        out = {"ok": res.ok, "verdict": verify.VERDICTS.get(res.verdict, ""), "detail": res.detail, "error": res.error}
+        if res.ok:
+            try:
+                out["credits"] = verify.credits(service, verify.get_key(db, service))
+            except Exception:
+                pass
+        return out
+
+    def verify_scope(body: dict) -> tuple[str, list]:
+        return where_for(body.get("rules"), body.get("segment_id"), body.get("q", ""), group_id=body.get("group_id"))
+
+    @app.post("/api/verify/estimate")
+    def verify_estimate(body: dict = Body(...)):
+        where, params = verify_scope(body)
+        n = lambda only_new: db.one(f"SELECT COUNT(*) n FROM contacts c WHERE {verify.scope_sql(where, only_new)}",
+                                    params)["n"]
+        return {"all": n(False), "new": n(True)}
+
+    @app.post("/api/verify/jobs")
+    def verify_start(body: dict = Body(...)):
+        where, params = verify_scope(body)
+        return verify.create_job(db, body.get("service"), where, params, bool(body.get("only_new", True)),
+                                 bool(body.get("mark_invalid", True)))
+
+    @app.post("/api/verify/jobs/{jid}/{action}")
+    def verify_action(jid: int, action: str):
+        j = verify.job(db, jid)
+        if action == "pause" and j["status"] == "running":
+            verify.set_job(db, jid, "paused")
+        elif action == "resume" and j["status"] == "paused":
+            db.x("UPDATE verify_jobs SET status='running', last_error=NULL WHERE id=?", (jid,))
+        elif action == "cancel" and j["status"] in ("running", "paused"):
+            verify.set_job(db, jid, "cancelled")
+        else:
+            raise ValueError("Azione non possibile ora")
+        return verify.job(db, jid)
+
+    @app.post("/api/contacts/{cid}/verify")
+    def verify_one(cid: int, body: dict = Body(...)):
+        res = verify.verify_contact(db, cid, body.get("service"), bool(body.get("mark_invalid", True)))
+        if not res.ok:
+            raise ValueError(res.error)
+        return {"verdict": verify.VERDICTS[res.verdict], "detail": res.detail, "contact": get_contact(cid)}
 
     # ---- exclusion list ------------------------------------------------------------
     @app.get("/api/exclusions")

@@ -5,7 +5,7 @@ const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const fmt = (n) => Number(n || 0).toLocaleString("it-IT");
-const STATUS_LABEL = { confirmed: "attivo", unsubscribed: "disiscritto", blacklisted: "blacklist", bounced: "bounce", complained: "spam",
+const STATUS_LABEL = { confirmed: "attivo", unsubscribed: "disiscritto", blacklisted: "blacklist", bounced: "bounce", complained: "spam", invalid: "non valida",
   draft: "bozza", sending: "in invio", paused: "in pausa", done: "completata", cancelled: "annullata", sent: "inviata", pending: "in coda", failed: "fallita", skipped: "saltata" };
 const pill = (s) => `<span class="pill ${esc(s)}">${esc(STATUS_LABEL[s] || s)}</span>`;
 let META = null;
@@ -210,6 +210,7 @@ views.contacts = async (gid) => {
       const r = await api(`/api/groups/${g.id}/remove`, { method: "POST", body: { rules: cs.rules, q: cs.q, from_group_id: g.id } });
       toast(`${fmt(r.removed)} tolti`); views.contacts();
     }) }] : []),
+    { label: "✅  Verifica questi indirizzi email", run: () => verifyDialog(scope()) },
     { label: "📤  Esporta questi contatti (CSV)", run: () => (location.href = `/api/contacts/export?rules=${encodeURIComponent(JSON.stringify(cs.rules))}&q=${encodeURIComponent(cs.q)}&group_id=${cs.group}`) },
     { label: "✏️  Cambia un campo su questi contatti", run: () => bulkDialog(scope()) },
     { label: "🗑  Elimina questi contatti", danger: true, run: () => bulkDelete(scope()) },
@@ -240,7 +241,7 @@ const loadContacts = latest(async (current, append) => {
 });
 async function editContact(id) {
   const c = id ? await api(`/api/contacts/${id}`) : { fields: { STATUS: "confirmed" }, groups: cs.group ? [cs.group] : [] };
-  const statuses = ["confirmed", "unsubscribed", "blacklisted", "bounced", "complained"];
+  const statuses = ["confirmed", "unsubscribed", "blacklisted", "bounced", "complained", "invalid"];
   if (!statuses.includes(c.fields.STATUS)) statuses.push(c.fields.STATUS);
   // show the columns of the contact's lists and any field with a value; the rest behind a toggle
   const mine = new Set(["EMAIL", "STATUS", ...c.groups.flatMap((gid) => (grp(gid) || { fields: [] }).fields)]);
@@ -254,7 +255,14 @@ async function editContact(id) {
     ${META.fields.filter(shown).map(input).join("")}
     ${hidden.length ? `<div id="moref" hidden>${hidden.map(input).join("")}</div><button class="small" id="moreb" style="margin-top:10px">Mostra tutti i campi (${hidden.length})</button>` : ""}
     ${GROUPS.length ? `<label class="f">Liste</label><div class="checks">${GROUPS.map((g) => `<label><input type="checkbox" data-g="${g.id}" ${c.groups.includes(g.id) ? "checked" : ""}> ${esc(g.name)}</label>`).join("")}</div>` : ""}
-    ${footer("Salva", id ? '<button class="danger" id="del">Elimina</button>' : "")}`);
+    ${footer("Salva", id ? '<button class="danger" id="del">Elimina</button><button id="vfy">✅ Verifica</button>' : "")}`);
+  if (id) $("#vfy", box).onclick = () => guard(async () => {
+    const svc = (await api("/api/verify")).services.find((x) => x.key);
+    if (!svc) return toast("Inserisci prima una chiave API in Impostazioni → Verifica", true);
+    $("#vfy", box).disabled = true; $("#vfy", box).textContent = "…";
+    try { const r = await api(`/api/contacts/${id}/verify`, { method: "POST", body: { service: svc.type } }); toast(`${c.email}: ${r.verdict} (${r.detail})`); closeModal(); await loadMeta(); loadContacts(false); }
+    finally { if ($("#vfy", box)) { $("#vfy", box).disabled = false; $("#vfy", box).textContent = "✅ Verifica"; } }
+  });
   if ($("#moreb", box)) $("#moreb", box).onclick = (e) => { $("#moref", box).hidden = false; e.target.remove(); };
   $("#ok", box).onclick = () => guard(async () => {
     const fields = {}; $$("[data-k]", box).forEach((el) => (fields[el.dataset.k] = el.value));
@@ -606,9 +614,9 @@ let settingsTab = "providers";
 views.settings = async () => {
   await loadMeta();
   $("#main").innerHTML = `<div class="head"><h1>Impostazioni</h1></div>
-    <div class="seg">${[["providers", "Fornitori"], ["fields", "Campi"], ["exclusions", "Esclusioni"], ["general", "Generale"]].map(([k, l]) => `<button data-t="${k}" class="${k === settingsTab ? "on" : ""}">${l}</button>`).join("")}</div><div id="stab"></div>`;
+    <div class="seg">${[["providers", "Fornitori"], ["verify", "Verifica"], ["fields", "Campi"], ["exclusions", "Esclusioni"], ["general", "Generale"]].map(([k, l]) => `<button data-t="${k}" class="${k === settingsTab ? "on" : ""}">${l}</button>`).join("")}</div><div id="stab"></div>`;
   $$(".seg button").forEach((b) => (b.onclick = () => { settingsTab = b.dataset.t; views.settings(); }));
-  await { providers: providersTab, fields: fieldsTab, exclusions: exclusionsTab, general: generalTab }[settingsTab]($("#stab"));
+  await { providers: providersTab, verify: verifyTab, fields: fieldsTab, exclusions: exclusionsTab, general: generalTab }[settingsTab]($("#stab"));
 };
 async function providersTab(el) {
   const provs = await api("/api/providers");
@@ -691,10 +699,67 @@ async function editField(f) {
     await api(`/api/fields/${f.key}`, { method: "DELETE" }); closeModal(); toast("Eliminato"); views.settings();
   });
 }
+// ---------------------------------------------------------------- email verification
+const VERDICT_CLASS = { valid: "sent", risky: "pending", invalid: "failed", unknown: "draft" };
+async function verifyDialog(scope) {
+  const [info, est] = await Promise.all([api("/api/verify"), api("/api/verify/estimate", { method: "POST", body: scope })]);
+  const ready = info.services.filter((x) => x.key);
+  if (!ready.length) { toast("Prima inserisci la chiave API del servizio di verifica", true); settingsTab = "verify"; return go("settings"); }
+  const box = modal(`<h2>Verifica gli indirizzi</h2>
+    <p class="muted small">Contatti mostrati (lista, filtro e ricerca attuali). Disiscritti e blacklist sono esclusi. Ogni indirizzo usa 1 credito del servizio.</p>
+    <label class="f">Servizio</label><select id="vs" class="full">${ready.map((x) => `<option value="${x.type}">${esc(x.label)}</option>`).join("")}</select>
+    <div class="checks" style="margin-top:8px">
+      <label><input type="checkbox" id="vnew" checked> Solo quelli mai verificati <span class="n" style="margin-left:auto">${fmt(est.new)}</span></label>
+      <label><input type="checkbox" id="vmark" checked> <span>Segna come <b>non valida</b> chi non passa (così non riceve email)</span></label></div>
+    <p id="vcount" style="margin:12px 0 0"></p>${footer("Avvia la verifica")}`);
+  const count = () => { const n = $("#vnew", box).checked ? est.new : est.all; $("#vcount", box).innerHTML = `<b>${fmt(n)}</b> indirizzi da verificare = circa <b>${fmt(n)}</b> crediti`; };
+  $("#vnew", box).onchange = count; count();
+  $("#ok", box).onclick = () => guard(async () => {
+    await api("/api/verify/jobs", { method: "POST", body: { ...scope, service: $("#vs", box).value, only_new: $("#vnew", box).checked, mark_invalid: $("#vmark", box).checked } });
+    closeModal(); toast("Verifica avviata"); settingsTab = "verify"; go("settings");
+  });
+}
+async function verifyTab(el) {
+  const d = await api("/api/verify");
+  const totals = Object.values(d.verdicts).map((l) => `<div><b>${fmt(d.contacts[l])}</b><span>${esc(l)}</span></div>`).join("")
+    + `<div><b>${fmt(d.contacts[""])}</b><span>da verificare</span></div>`;
+  const jobs = d.jobs.map((j) => {
+    const pct = j.total ? Math.round((100 * j.done) / j.total) : 100;
+    const c = Object.entries(j.counts).map(([k, n]) => `<span class="pill ${VERDICT_CLASS[k] || "failed"}">${esc(d.verdicts[k] || "errori")} ${fmt(n)}</span>`).join(" ");
+    return `<div class="card"><div class="row"><b class="grow">${esc(j.label)} · ${fmt(j.done)} / ${fmt(j.total)}</b>${pill(j.status === "running" ? "sending" : j.status)}</div>
+      <div class="bar"><span style="width:${pct}%"></span></div><div class="row small">${c || '<span class="muted">nessun risultato ancora</span>'}</div>
+      ${j.last_error ? `<p class="err small">${esc(j.last_error)}</p>` : ""}
+      <div class="actions">${j.status === "running" ? `<button data-a="pause" data-j="${j.id}">⏸ Pausa</button>` : ""}${j.status === "paused" ? `<button class="primary" data-a="resume" data-j="${j.id}">▶ Riprendi</button>` : ""}${["running", "paused"].includes(j.status) ? `<button class="danger" data-a="cancel" data-j="${j.id}">Annulla</button>` : ""}</div></div>`;
+  }).join("");
+  el.innerHTML = `<p class="small muted">Controlla se gli indirizzi esistono prima di inviare. Il risultato va nel campo <code>VERIFICA</code> (${Object.values(d.verdicts).map(esc).join(", ")}): lo puoi usare nei filtri e nei segmenti. Per avviare: Contatti → ⋯ → Verifica questi indirizzi.</p>
+    <div class="card"><div class="stats">${totals}</div></div>
+    ${jobs ? `<h2>Verifiche</h2>${jobs}` : ""}
+    <h2>Servizi</h2>
+    ${d.services.map((x) => `<div class="card"><div class="row"><b class="grow">${esc(x.label)}</b>${x.key ? '<span class="pill confirmed">collegato</span>' : ""}</div>
+      <label class="f">Chiave API</label><input data-k="${x.type}" class="full" type="password" autocomplete="new-password" value="${esc(x.key)}" placeholder="incolla qui la chiave">
+      <p class="small muted">La trovi qui: <a href="${esc(x.key_page)}" target="_blank" rel="noopener">${esc(x.key_page)}</a></p>
+      <div class="actions"><button data-t="${x.type}" ${x.key ? "" : "disabled"}>Prova</button><button class="primary" data-s="${x.type}">Salva</button></div></div>`).join("")}`;
+  $$("[data-s]", el).forEach((b) => (b.onclick = () => guard(async () => {
+    await api("/api/verify/keys", { method: "PUT", body: { service: b.dataset.s, api_key: $(`[data-k="${b.dataset.s}"]`, el).value } });
+    toast("Chiave salvata"); views.settings();
+  })));
+  $$("[data-t]", el).forEach((b) => (b.onclick = () => guard(async () => {
+    const email = prompt("Indirizzo da provare (usa 1 credito):", localStorage.getItem("mailer.testto") || ""); if (!email) return;
+    const r = await api("/api/verify/test", { method: "POST", body: { service: b.dataset.t, email } });
+    r.ok ? toast(`${email}: ${r.verdict} (${r.detail})${r.credits != null ? ` · crediti rimasti ${fmt(r.credits)}` : ""}`) : toast(r.error, true);
+  })));
+  $$("[data-a]", el).forEach((b) => (b.onclick = () => guard(async () => {
+    if (b.dataset.a === "cancel" && !confirm("Annullare la verifica? I risultati già ottenuti restano.")) return;
+    await api(`/api/verify/jobs/${b.dataset.j}/${b.dataset.a}`, { method: "POST" }); views.settings();
+  })));
+  clearInterval(refreshTimer);
+  if (d.jobs.some((j) => j.status === "running")) refreshTimer = setInterval(() => { if (current === "settings" && settingsTab === "verify" && $("#modal").hidden && !el.contains(document.activeElement)) guard(() => views.settings()); }, 4000);
+}
+
 const ex = { q: "", page: 1 };
 async function exclusionsTab(el) {
   const d = await api("/api/exclusions?" + new URLSearchParams({ q: ex.q, page: 1, per_page: 50 }));
-  const kinds = [["blacklisted", "Blacklist"], ["unsubscribed", "Disiscritti"], ["bounced", "Bounce"], ["complained", "Spam"]];
+  const kinds = [["blacklisted", "Blacklist"], ["unsubscribed", "Disiscritti"], ["bounced", "Bounce"], ["complained", "Spam"], ["invalid", "Non valide"]];
   const pre = ["blacklisted", "unsubscribed"];
   el.innerHTML = `<p class="small muted">Gli indirizzi qui non sono più contatti: non ricevono email e un nuovo import non li fa tornare. Puoi sempre ripristinarli.</p>
     <div class="card"><b>Sposta qui dai contatti</b>
