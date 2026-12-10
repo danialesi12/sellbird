@@ -40,6 +40,41 @@ def unsubscribe_url(db: DB, contact_id: int) -> str:
     return f"{base}/u/{unsubscribe_token(db, contact_id)}"
 
 
+# ---- open tracking -------------------------------------------------------------
+def open_token(db: DB, send_id: int) -> str:
+    sig = hmac.new(db.get_setting("secret").encode(), f"open:{send_id}".encode(), hashlib.sha256).hexdigest()[:16]
+    return f"{send_id}.{sig}"
+
+
+def check_open_token(db: DB, token: str) -> int | None:
+    try:
+        sid = int(token.split(".", 1)[0])
+    except ValueError:
+        return None
+    return sid if hmac.compare_digest(open_token(db, sid), token) else None
+
+
+def tracking_enabled(db: DB) -> bool:
+    return db.get_setting("track_opens", "1") == "1"
+
+
+def add_open_pixel(db: DB, html: str, send_id: int) -> str:
+    """A 1x1 image: when the email client loads it, the open is recorded."""
+    base = (db.get_setting("public_url") or os.environ.get("MAILER_PUBLIC_URL") or "").rstrip("/")
+    if not html or not base.startswith("http") or not tracking_enabled(db):
+        return html
+    tag = (f'<img src="{base}/o/{open_token(db, send_id)}.gif" width="1" height="1" alt="" '
+           f'style="display:block;border:0;width:1px;height:1px">')
+    i = html.lower().rfind("</body>")
+    return html[:i] + tag + html[i:] if i >= 0 else html + tag
+
+
+def record_open(db: DB, send_id: int) -> None:
+    t = now()
+    db.x("UPDATE sends SET opens = opens + 1, opened_at = COALESCE(opened_at, ?), last_open_at = ? "
+         "WHERE id = ? AND status = 'sent'", (t, t, send_id))
+
+
 # ---- rendering ---------------------------------------------------------------
 def group_where(db: DB, group_id) -> tuple[str, list]:
     if not db.one("SELECT id FROM groups WHERE id=?", (group_id,)):
@@ -87,7 +122,7 @@ def campaign_targets(camp) -> list:
     return json.loads(t) if isinstance(t, str) else (t or [])
 
 
-def render_for(db: DB, campaign: dict, contact: dict) -> dict:
+def render_for(db: DB, campaign: dict, contact: dict, send_id: int | None = None) -> dict:
     values = dict(contact["fields"])
     unsub = unsubscribe_url(db, contact["id"])
     values.update(merge.system_values(campaign.get("name", ""), unsub, contact["id"]))
@@ -95,6 +130,8 @@ def render_for(db: DB, campaign: dict, contact: dict) -> dict:
     html = merge.render(campaign.get("html", ""), values, html=True)
     text = merge.render(campaign.get("text", ""), values) if (campaign.get("text") or "").strip() \
         else merge.html_to_text(html)
+    if send_id:
+        html = add_open_pixel(db, html, send_id)
     headers = {"List-Unsubscribe": f"<{unsub}>"}
     if unsub.startswith("https://"):
         headers["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
@@ -174,6 +211,7 @@ def campaign_stats(db: DB, cid: int) -> dict:
     rows = db.q("SELECT status, COUNT(*) n FROM sends WHERE campaign_id=? GROUP BY status", (cid,))
     stats = {r["status"]: r["n"] for r in rows}
     stats["total"] = sum(stats.values())
+    stats["opened"] = db.one("SELECT COUNT(*) n FROM sends WHERE campaign_id=? AND opened_at IS NOT NULL", (cid,))["n"]
     return stats
 
 
@@ -255,7 +293,7 @@ class Worker:
         if contact["status"] in SUPPRESSED_STATUSES:
             db.x("UPDATE sends SET status='skipped', error=? WHERE id=?", (f"stato {contact['status']}", s["id"]))
             return
-        rendered = render_for(db, camp, contact)
+        rendered = render_for(db, camp, contact, send_id=s["id"])
         # unique per installation: a recreated database must not reuse a key the provider saw in the last 24h
         inst = hashlib.sha256(db.get_setting("secret").encode()).hexdigest()[:10]
         msg = build_message(prov, contact["email"], rendered, idem=f"m{inst}-c{camp['id']}-s{s['id']}")

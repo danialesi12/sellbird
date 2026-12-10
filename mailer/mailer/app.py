@@ -12,7 +12,9 @@ import io
 import os
 import secrets
 import time
+from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from urllib.parse import parse_qs
 
 from fastapi import Body, FastAPI, HTTPException, Request
@@ -73,7 +75,7 @@ def create_app(db: DB | None = None, start_worker: bool = True) -> FastAPI:
     @app.middleware("http")
     async def auth(request: Request, call_next):
         path = request.url.path
-        public = path.startswith(("/u/", "/static/icon")) or path in public_paths
+        public = path.startswith(("/u/", "/o/", "/static/icon")) or path in public_paths
         if password and not public and not valid_session(request.cookies.get(SESSION_COOKIE, "")):
             if path.startswith("/api/"):
                 return JSONResponse({"error": "Accesso scaduto: entra di nuovo"}, status_code=401)
@@ -160,7 +162,8 @@ def create_app(db: DB | None = None, start_worker: bool = True) -> FastAPI:
                                for k, v in providers.PROVIDER_TYPES.items()},
             "system_tags": sorted(merge.SYSTEM_TAGS),
             "suppressed_statuses": list(SUPPRESSED_STATUSES),
-            "settings": {"public_url": db.get_setting("public_url") or os.environ.get("MAILER_PUBLIC_URL", "")},
+            "settings": {"public_url": db.get_setting("public_url") or os.environ.get("MAILER_PUBLIC_URL", ""),
+                         "track_opens": sender.tracking_enabled(db)},
             "counts": {
                 "contacts": db.one("SELECT COUNT(*) n FROM contacts")["n"],
                 "excluded": db.one("SELECT COUNT(*) n FROM exclusions")["n"],
@@ -171,6 +174,8 @@ def create_app(db: DB | None = None, start_worker: bool = True) -> FastAPI:
 
     @app.put("/api/settings")
     def put_settings(body: dict = Body(...)):
+        if "track_opens" in body:
+            db.set_setting("track_opens", "1" if body["track_opens"] else "0")
         if "public_url" in body:
             url = str(body["public_url"] or "").strip().rstrip("/")
             if url and not url.startswith(("http://", "https://")):
@@ -374,6 +379,58 @@ def create_app(db: DB | None = None, start_worker: bool = True) -> FastAPI:
             where, params = where_for(body.get("rules"), body.get("segment_id"), body.get("q", ""), group_id=body.get("from_group_id"))
             n = db.remove_from_group(gid, f"SELECT c.id FROM contacts c WHERE {where}", params)
         return {"removed": n, "group": db.group(gid)}
+
+    # ---- opens -------------------------------------------------------------------
+    def opens_where(campaign_id: int, q: str) -> tuple[str, list]:
+        where, params = "s.opened_at IS NOT NULL", []
+        if campaign_id:
+            where += " AND s.campaign_id = ?"
+            params.append(campaign_id)
+        if q:
+            where += " AND (s.email LIKE ? OR c.name LIKE ?)"
+            params += [f"%{q}%", f"%{q}%"]
+        return where, params
+
+    OPENS_SQL = ("SELECT s.email, s.contact_id, s.campaign_id, c.name AS campaign, s.sent_at, s.opened_at, "
+                 "s.last_open_at, s.opens FROM sends s JOIN campaigns c ON c.id = s.campaign_id WHERE {w} "
+                 "ORDER BY s.opened_at DESC, s.id DESC")
+
+    @app.get("/api/opens")
+    def list_opens(campaign_id: int = 0, q: str = "", page: int = 1, per_page: int = 50):
+        """Unique opens: one row per contact and campaign, with the first open."""
+        where, params = opens_where(campaign_id, q)
+        total = db.one(f"SELECT COUNT(*) n FROM sends s JOIN campaigns c ON c.id = s.campaign_id WHERE {where}",
+                       params)["n"]
+        per_page = max(1, min(per_page, 500))
+        rows = db.q(OPENS_SQL.format(w=where) + " LIMIT ? OFFSET ?", [*params, per_page, (max(page, 1) - 1) * per_page])
+        camps = db.q("SELECT c.id, c.name, SUM(s.status='sent') sent, SUM(s.opened_at IS NOT NULL) opened "
+                     "FROM campaigns c JOIN sends s ON s.campaign_id = c.id GROUP BY c.id ORDER BY c.id DESC")
+        return {"total": total, "items": [dict(r) for r in rows], "campaigns": [dict(r) for r in camps],
+                "tracking": sender.tracking_enabled(db),
+                "public_url": db.get_setting("public_url") or os.environ.get("MAILER_PUBLIC_URL", "")}
+
+    @app.get("/api/opens/export")
+    def export_opens(campaign_id: int = 0, q: str = "", tz: str = "Europe/Rome"):
+        try:
+            zone = ZoneInfo(tz)
+        except Exception:
+            zone = ZoneInfo("Europe/Rome")
+
+        def local(t):
+            if not t:
+                return "", ""
+            d = datetime.strptime(t, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).astimezone(zone)
+            return d.strftime("%Y-%m-%d"), d.strftime("%H:%M:%S")
+        where, params = opens_where(campaign_id, q)
+        out = io.StringIO()
+        w = csv.writer(out)
+        w.writerow(["EMAIL", "CAMPAGNA", "GIORNO_APERTURA", "ORA_APERTURA", "APERTURE", "ULTIMA_APERTURA", "INVIATA"])
+        for r in db.q(OPENS_SQL.format(w=where), params):
+            day, hour = local(r["opened_at"])
+            last = " ".join(local(r["last_open_at"]))
+            w.writerow([r["email"], r["campaign"], day, hour, r["opens"], last, " ".join(local(r["sent_at"]))])
+        return Response(out.getvalue(), media_type="text/csv",
+                        headers={"Content-Disposition": 'attachment; filename="aperture.csv"'})
 
     # ---- email verification --------------------------------------------------------
     @app.get("/api/verify")
@@ -805,6 +862,17 @@ def create_app(db: DB | None = None, start_worker: bool = True) -> FastAPI:
              (now(), cid))
         return HTMLResponse(page("Disiscrizione completata",
                                  "Non riceverai più nostre email. / You have been unsubscribed."))
+
+    # 1x1 transparent GIF for open tracking
+    PIXEL = bytes.fromhex("47494638396101000100800000000000ffffff21f90401000000002c00000000010001000002024401003b")
+
+    @app.get("/o/{token}.gif", include_in_schema=False)
+    def open_pixel(token: str):
+        sid = sender.check_open_token(db, token)
+        if sid:
+            sender.record_open(db, sid)
+        return Response(PIXEL, media_type="image/gif",
+                        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"})
 
     @app.get("/u/{token}", include_in_schema=False)
     def unsub_get(token: str):

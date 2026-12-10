@@ -124,7 +124,7 @@ const views = {};
 let current = "contacts", refreshTimer = null;
 function go(view, arg) {
   current = view; navToken++; clearInterval(refreshTimer); closeModal();
-  const tab = ["list", "exclusions"].includes(view) ? "lists" : view;
+  const tab = ["list", "exclusions"].includes(view) ? "lists" : view === "opens" ? "campaigns" : view;
   $$("#nav button").forEach((b) => b.classList.toggle("on", b.dataset.view === tab));
   $("#main").innerHTML = '<p class="muted">Caricamento…</p>';
   window.scrollTo(0, 0);
@@ -432,9 +432,10 @@ function editSegment(seg, gid) {
 // ---------------------------------------------------------------- campaigns
 views.campaigns = async () => {
   const camps = await api("/api/campaigns");
-  $("#main").innerHTML = `<div class="head"><h1>Campagne</h1><button class="primary icon" id="cnew">+</button></div>
-    <div class="list">${camps.map((c) => `<div class="item" data-id="${c.id}"><div class="main"><div class="t">${esc(c.name)}</div><div class="s">${c.status === "draft" ? `${fmt(c.audience)} destinatari${c.targets.length ? "" : " · scegli a chi"}` : `${fmt(c.stats.sent)} inviate su ${fmt(c.stats.total)}`}</div></div>${pill(c.status)}</div>`).join("")
+  $("#main").innerHTML = `<div class="head"><h1>Campagne</h1><button id="copens">👁 Aperture</button><button class="primary icon" id="cnew">+</button></div>
+    <div class="list">${camps.map((c) => `<div class="item" data-id="${c.id}"><div class="main"><div class="t">${esc(c.name)}</div><div class="s">${c.status === "draft" ? `${fmt(c.audience)} destinatari${c.targets.length ? "" : " · scegli a chi"}` : `${fmt(c.stats.sent)} inviate su ${fmt(c.stats.total)} · ${fmt(c.stats.opened)} aperte`}</div></div>${pill(c.status)}</div>`).join("")
       || '<div class="empty">Nessuna campagna. Prima aggiungi un fornitore in Impostazioni.</div>'}</div>`;
+  $("#copens").onclick = () => go("opens");
   $("#cnew").onclick = () => guard(async () => { const c = await api("/api/campaigns", { method: "POST", body: { name: "Nuova campagna", targets: [] } }); openCampaign(c.id); });
   $$(".item").forEach((el) => (el.onclick = () => openCampaign(+el.dataset.id)));
 };
@@ -575,7 +576,7 @@ function campaignProgress(c, provs) {
   const draw = () => {
     const s = c.stats, total = s.total || 0, done = (s.sent || 0) + (s.failed || 0) + (s.skipped || 0) + (s.cancelled || 0);
     $("#main").innerHTML = `<div class="head"><button class="icon" id="cback">‹</button><h1 class="grow">${esc(c.name)}</h1>${pill(c.status)}</div>
-    <div class="card"><div class="stats"><div><b>${fmt(s.sent)}</b><span>inviate</span></div><div><b>${fmt(s.pending)}</b><span>in coda</span></div><div><b>${fmt(s.failed)}</b><span>fallite</span></div><div><b>${fmt(s.skipped)}</b><span>saltate</span></div></div>
+    <div class="card"><div class="stats"><div><b>${fmt(s.sent)}</b><span>inviate</span></div><div><b>${fmt(s.opened)}</b><span>aperte${s.sent ? ` (${Math.round((100 * (s.opened || 0)) / s.sent)}%)` : ""}</span></div><div><b>${fmt(s.pending)}</b><span>in coda</span></div><div><b>${fmt(s.failed)}</b><span>fallite</span></div><div><b>${fmt(s.skipped)}</b><span>saltate</span></div></div>
       <div class="bar"><span style="width:${total ? (100 * done) / total : 0}%"></span></div>
       <p class="small muted" style="margin:0">${esc(c.subject)}</p>
       ${c.last_error ? `<p class="err small">${esc(c.last_error)}</p>` : ""}
@@ -585,6 +586,7 @@ function campaignProgress(c, provs) {
         ${s.failed ? '<button id="bretry">Riprova le fallite</button>' : ""}
         ${c.status === "paused" ? `<select id="bprov">${provs.map((p) => `<option value="${p.id}" ${p.id === c.provider_id ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select><button class="primary" id="bresume">▶ Riprendi</button>` : ""}
         ${!["sending", "paused"].includes(c.status) ? '<button id="bdup">Duplica come bozza</button>' : ""}
+        ${s.opened ? '<button id="bopens">👁 Chi ha aperto</button>' : ""}
       </div></div>
     <div class="row"><h2 class="grow">Destinatari</h2><select id="sfilter"><option value="">tutti</option>${["sent", "pending", "failed", "skipped", "cancelled"].map((x) => `<option value="${x}" ${x === filter ? "selected" : ""}>${STATUS_LABEL[x] || x}</option>`).join("")}</select></div>
     <div class="list" id="slist"></div>`;
@@ -597,6 +599,7 @@ function campaignProgress(c, provs) {
       await api(`/api/campaigns/${c.id}`, { method: "PUT", body: { provider_id: +$("#bprov").value } });
       await api(`/api/campaigns/${c.id}/start`, { method: "POST", body: {} }); refresh();
     });
+    if ($("#bopens")) $("#bopens").onclick = () => go("opens", c.id);
     if ($("#bdup")) $("#bdup").onclick = () => guard(async () => { const d = await api(`/api/campaigns/${c.id}/duplicate`, { method: "POST" }); openCampaign(d.id); });
     $("#sfilter").onchange = (e) => { filter = e.target.value; loadSends(); };
     loadSends();
@@ -610,6 +613,47 @@ function campaignProgress(c, provs) {
   draw();
   refreshTimer = setInterval(() => { if (current === "campaigns" && c.status === "sending") guard(refresh); }, 3000);
 }
+
+// ---------------------------------------------------------------- opens
+const when = (t) => (t ? new Date(t.replace(" ", "T") + "Z") : null);
+const dayStr = (t) => when(t)?.toLocaleDateString("it-IT", { weekday: "short", day: "numeric", month: "short", year: "numeric" }) || "";
+const timeStr = (t) => when(t)?.toLocaleTimeString("it-IT", { hour: "2-digit", minute: "2-digit" }) || "";
+const op = { campaign: 0, q: "", page: 1, items: [] };
+views.opens = async (cid) => {
+  if (cid !== undefined) { op.campaign = +cid; op.q = ""; }
+  const d = await api("/api/opens?" + new URLSearchParams({ campaign_id: op.campaign, q: op.q, page: 1, per_page: 50 }));
+  op.page = 1; op.items = d.items;
+  const warn = !d.tracking ? "Le aperture non vengono registrate: attivale in Impostazioni → Generale."
+    : !/^https?:/.test(d.public_url) ? "Manca l'indirizzo pubblico dell'app (Impostazioni → Generale): senza, le aperture non si registrano." : "";
+  $("#main").innerHTML = `<div class="head"><button class="icon" id="oback">‹</button><h1 class="grow">Aperture</h1><button id="oexp">📤 CSV</button></div>
+    ${warn ? `<p class="err small">${esc(warn)}</p>` : ""}
+    <select id="ocamp" class="full" style="margin-bottom:8px"><option value="0">Tutte le campagne</option>${d.campaigns.map((c) => `<option value="${c.id}" ${c.id === op.campaign ? "selected" : ""}>${esc(c.name)} · ${fmt(c.opened)} su ${fmt(c.sent)}</option>`).join("")}</select>
+    <input id="oq" class="full" type="search" placeholder="Cerca email o campagna…" value="${esc(op.q)}">
+    <p class="small muted" id="ototal" style="margin:10px 2px"></p>
+    <div class="list" id="olist"></div><div class="row" style="margin-top:12px;justify-content:center"><button id="omore" hidden>Carica altri</button></div>
+    <p class="small muted">Una riga per contatto e campagna: giorno e ora della prima apertura. Alcuni programmi di posta (es. Apple Mail) aprono le immagini da soli, quindi i numeri sono indicativi.</p>`;
+  const draw = (total) => {
+    $("#ototal").textContent = `${fmt(total)} aperture uniche`;
+    $("#olist").innerHTML = op.items.map((o) => `<div class="item" data-c="${o.contact_id}"><div class="main"><div class="t">${esc(o.email)}</div>
+      <div class="s">${esc(o.campaign)} · ${esc(dayStr(o.opened_at))} alle ${esc(timeStr(o.opened_at))}</div></div><div class="n small" title="volte">${o.opens > 1 ? `${fmt(o.opens)}×` : ""}</div></div>`).join("")
+      || '<div class="empty">Nessuna apertura ancora.</div>';
+    $$("#olist .item").forEach((el) => (el.onclick = () => guard(async () => { try { await editContact(+el.dataset.c); } catch (e) { toast("Contatto non più presente", true); } })));
+    $("#omore").hidden = op.items.length >= total;
+  };
+  draw(d.total);
+  $("#oback").onclick = () => go("campaigns");
+  $("#ocamp").onchange = (e) => views.opens(+e.target.value);
+  const search = latest(async (current) => {
+    const r = await api("/api/opens?" + new URLSearchParams({ campaign_id: op.campaign, q: op.q, page: 1, per_page: 50 }));
+    if (current()) { op.page = 1; op.items = r.items; draw(r.total); }
+  });
+  let t; $("#oq").oninput = (e) => { op.q = e.target.value; clearTimeout(t); t = setTimeout(() => guard(search), 300); };
+  $("#omore").onclick = () => guard(async () => {
+    op.page++; const r = await api("/api/opens?" + new URLSearchParams({ campaign_id: op.campaign, q: op.q, page: op.page, per_page: 50 }));
+    op.items = op.items.concat(r.items); draw(r.total);
+  });
+  $("#oexp").onclick = () => (location.href = "/api/opens/export?" + new URLSearchParams({ campaign_id: op.campaign, q: op.q, tz: Intl.DateTimeFormat().resolvedOptions().timeZone || "Europe/Rome" }));
+};
 
 // ---------------------------------------------------------------- settings: providers, fields, general
 let settingsTab = "providers";
@@ -828,10 +872,11 @@ async function generalTab(el) {
   el.innerHTML = `<div class="card"><label class="f" style="margin-top:0">Indirizzo pubblico dell'app</label>
     <input id="purl" class="full" value="${esc(META.settings.public_url)}" placeholder="https://mailer.tuodominio.it">
     <p class="small muted">Serve al link di disiscrizione <code>{{UNSUBSCRIBE_URL}}</code>, che viene messo anche nell'intestazione List-Unsubscribe di ogni email. Deve essere un indirizzo raggiungibile da Internet.</p>
+    <div class="checks"><label><input type="checkbox" id="gtrack" ${META.settings.track_opens ? "checked" : ""}> <span>Registra le aperture delle email<br><span class="small muted">Mette un'immagine invisibile nelle email inviate da ora in poi.</span></span></label></div>
     <div class="actions"><button class="primary" id="gsave">Salva</button></div></div>
     <p class="small muted">${fmt(META.counts.contacts)} contatti in totale, ${fmt(META.counts.sendable)} contattabili.</p>
     <form method="post" action="/logout" class="actions"><button type="submit">Esci</button></form>`;
-  $("#gsave").onclick = () => guard(async () => { await api("/api/settings", { method: "PUT", body: { public_url: $("#purl").value } }); toast("Salvato"); });
+  $("#gsave").onclick = () => guard(async () => { await api("/api/settings", { method: "PUT", body: { public_url: $("#purl").value, track_opens: $("#gtrack").checked } }); await loadMeta(); toast("Salvato"); });
 }
 
 const metaReady = loadMeta();

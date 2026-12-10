@@ -173,6 +173,10 @@ class DB:
 
     def _migrate(self) -> None:
         """Columns added after the first release (databases already in use)."""
+        send_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(sends)")}
+        for col, ddl in (("opened_at", "TEXT"), ("last_open_at", "TEXT"), ("opens", "INTEGER NOT NULL DEFAULT 0")):
+            if col not in send_cols:  # open tracking: first open, last open, how many
+                self.conn.execute(f"ALTER TABLE sends ADD COLUMN {col} {ddl}")
         cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(campaigns)")}
         if "group_id" not in cols:
             self.conn.execute("ALTER TABLE campaigns ADD COLUMN group_id INTEGER")

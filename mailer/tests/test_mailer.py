@@ -542,3 +542,43 @@ def test_verify_job(client, db):
     # segment on the result
     seg = {"match": "all", "rules": [{"field": "VERIFICA", "op": "eq", "value": "rischiosa"}]}
     assert client.post("/api/segments/preview", json={"rules": seg}).json()["total"] == 1
+
+
+def test_open_tracking(client, db):
+    import re as _re
+    db.set_setting("public_url", "https://mailer.example.com")
+    cid = setup_campaign(db)
+    sent = []
+    w = sender.Worker(db, send_fn=lambda t, c, m: (sent.append(m), providers.Result(ok=True, message_id="x"))[1],
+                      sleep=lambda s: None)
+    client.post(f"/api/campaigns/{cid}/start", json={"confirm": "INVIA"})
+    w.tick()
+    assert sent
+    m = _re.search(r'src="https://mailer\.example\.com(/o/[^"]+\.gif)"', sent[0].html)
+    assert m, sent[0].html
+    pixel = m.group(1)
+    # the pixel works without logging in and counts the first open once, then repeats
+    r = client.get(pixel)
+    assert r.status_code == 200 and r.headers["content-type"] == "image/gif"
+    client.get(pixel)
+    assert client.get("/o/1.forged.gif").status_code == 200  # never errors, records nothing
+    d = client.get("/api/opens").json()
+    assert d["total"] == 1
+    row = d["items"][0]
+    assert row["email"] == sent[0].to and row["opens"] == 2 and row["campaign"] == "C" and row["opened_at"]
+    assert client.get(f"/api/campaigns/{cid}").json()["stats"]["opened"] == 1
+    csv_text = client.get("/api/opens/export").text
+    assert csv_text.splitlines()[0].startswith("EMAIL,CAMPAGNA,GIORNO_APERTURA,ORA_APERTURA,APERTURE")
+    assert sent[0].to in csv_text
+    # turned off: no pixel in new emails
+    client.put("/api/settings", json={"track_opens": False})
+    assert "/o/" not in sender.add_open_pixel(db, "<p>x</p>", 5)
+
+
+def test_open_pixel_is_public(tmp_path, monkeypatch):
+    monkeypatch.setenv("MAILER_PASSWORD", "pw")
+    from mailer.app import create_app
+    from fastapi.testclient import TestClient
+    c = TestClient(create_app(DB(tmp_path / "p.db"), start_worker=False))
+    assert c.get("/o/1.abc.gif").status_code == 200
+    assert c.get("/api/opens").status_code == 401
