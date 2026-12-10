@@ -58,6 +58,7 @@ PROVIDER_TYPES = {
         "config": [
             {"key": "api_key", "label": "API key (re_…)", "secret": True, "required": True},
             {"key": "base_url", "label": "Endpoint", "default": "https://api.resend.com/emails"},
+            {"key": "webhook_secret", "label": "Signing secret del webhook (whsec_…, opzionale: verifica gli eventi)", "secret": True, "advanced": True},
             {"key": "body_template", "label": "Corpo richiesta JSON personalizzato (avanzato, opzionale)", "multiline": True},
         ],
     },

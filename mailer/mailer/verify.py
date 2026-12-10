@@ -158,6 +158,19 @@ def ensure_fields(db: DB) -> None:
             db.add_field(key, label, type_)
 
 
+def show_in_lists(db: DB, contact_sql: str, params: list | tuple = ()) -> None:
+    """Add the result fields to the columns of the lists these contacts are in.
+
+    A list with its own columns shows (and filters on) only those, so without this the
+    result would be saved but invisible there. Lists with no columns show every field.
+    """
+    keys = [k for k, _, _ in RESULT_FIELDS]
+    rows = db.q(f"SELECT DISTINCT m.group_id FROM group_members m WHERE m.contact_id IN ({contact_sql}) "
+                f"AND EXISTS (SELECT 1 FROM group_fields f WHERE f.group_id = m.group_id)", params)
+    for r in rows:
+        db.add_group_fields(r["group_id"], keys)
+
+
 # what happens to an address that fails: moved to the exclusion list, marked 'invalid', or left alone
 INVALID_ACTIONS = ("exclude", "mark", "none")
 
@@ -191,6 +204,7 @@ def verify_contact(db: DB, contact_id: int, service: str, invalid_action: str = 
     excluded = False
     if res.ok:
         ensure_fields(db)
+        show_in_lists(db, "?", (contact_id,))
         excluded = save_result(db, contact_id, res, invalid_action)
     return res, excluded
 
@@ -225,6 +239,8 @@ def create_job(db: DB, service: str, where: str, params: list, only_new: bool, i
         db.conn.execute("UPDATE verify_jobs SET total=?, status=? WHERE id=?",
                         (total, "running" if total else "done", jid))
         db.conn.commit()
+    if total:
+        show_in_lists(db, "SELECT contact_id FROM verify_items WHERE job_id=?", (jid,))
     return job(db, jid)
 
 

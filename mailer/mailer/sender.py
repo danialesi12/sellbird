@@ -12,7 +12,7 @@ import threading
 import time
 from datetime import datetime, timezone
 
-from . import merge, providers, segments
+from . import footers, merge, providers, segments, templates, tracking, utm
 from .db import DB, SUPPRESSED_STATUSES, now
 
 log = logging.getLogger("mailer.sender")
@@ -35,44 +35,14 @@ def check_unsubscribe_token(db: DB, token: str) -> int | None:
     return cid if hmac.compare_digest(unsubscribe_token(db, cid), token) else None
 
 
+def public_base(db: DB) -> str:
+    """The app's address on the Internet, as set by the user ('' when not set)."""
+    return (db.get_setting("public_url") or os.environ.get("MAILER_PUBLIC_URL") or "").rstrip("/")
+
+
 def unsubscribe_url(db: DB, contact_id: int) -> str:
-    base = (db.get_setting("public_url") or os.environ.get("MAILER_PUBLIC_URL") or "http://127.0.0.1:8025").rstrip("/")
+    base = public_base(db) or "http://127.0.0.1:8025"
     return f"{base}/u/{unsubscribe_token(db, contact_id)}"
-
-
-# ---- open tracking -------------------------------------------------------------
-def open_token(db: DB, send_id: int) -> str:
-    sig = hmac.new(db.get_setting("secret").encode(), f"open:{send_id}".encode(), hashlib.sha256).hexdigest()[:16]
-    return f"{send_id}.{sig}"
-
-
-def check_open_token(db: DB, token: str) -> int | None:
-    try:
-        sid = int(token.split(".", 1)[0])
-    except ValueError:
-        return None
-    return sid if hmac.compare_digest(open_token(db, sid), token) else None
-
-
-def tracking_enabled(db: DB) -> bool:
-    return db.get_setting("track_opens", "1") == "1"
-
-
-def add_open_pixel(db: DB, html: str, send_id: int) -> str:
-    """A 1x1 image: when the email client loads it, the open is recorded."""
-    base = (db.get_setting("public_url") or os.environ.get("MAILER_PUBLIC_URL") or "").rstrip("/")
-    if not html or not base.startswith("http") or not tracking_enabled(db):
-        return html
-    tag = (f'<img src="{base}/o/{open_token(db, send_id)}.gif" width="1" height="1" alt="" '
-           f'style="display:block;border:0;width:1px;height:1px">')
-    i = html.lower().rfind("</body>")
-    return html[:i] + tag + html[i:] if i >= 0 else html + tag
-
-
-def record_open(db: DB, send_id: int) -> None:
-    t = now()
-    db.x("UPDATE sends SET opens = opens + 1, opened_at = COALESCE(opened_at, ?), last_open_at = ? "
-         "WHERE id = ? AND status = 'sent'", (t, t, send_id))
 
 
 # ---- rendering ---------------------------------------------------------------
@@ -122,20 +92,41 @@ def campaign_targets(camp) -> list:
     return json.loads(t) if isinstance(t, str) else (t or [])
 
 
-def render_for(db: DB, campaign: dict, contact: dict, send_id: int | None = None) -> dict:
+def render_for(db: DB, campaign: dict, contact: dict, send_id: int | None = None,
+               asset_base: str | None = None) -> dict:
+    """asset_base: where template images (/ti/...) are served; None = the public address (for emails),
+    '' = keep them relative (preview inside the app)."""
     values = dict(contact["fields"])
     unsub = unsubscribe_url(db, contact["id"])
     values.update(merge.system_values(campaign.get("name", ""), unsub, contact["id"]))
     subject = merge.render(campaign.get("subject", ""), values).replace("\n", " ").strip()
-    html = merge.render(campaign.get("html", ""), values, html=True)
-    text = merge.render(campaign.get("text", ""), values) if (campaign.get("text") or "").strip() \
-        else merge.html_to_text(html)
-    if send_id:
-        html = add_open_pixel(db, html, send_id)
+    footer = footer_of(db, campaign)
+    html = merge.render(footers.attach(campaign.get("html", ""), footer), values, html=True)
+    html = templates.absolute_assets(html, public_base(db) if asset_base is None else asset_base)
+    # UTM before the text version, so its links carry them too; never on the app's own links
+    html = utm.apply(html, campaign.get("utm", ""), values, campaign.get("name", ""),
+                     skip=(unsub, *((public_base(db) + "/",) if public_base(db) else ())))
+    if (campaign.get("text") or "").strip():
+        text = merge.render(campaign["text"], values)
+        if footer.strip():
+            text = text.rstrip() + "\n\n" + merge.html_to_text(merge.render(footer, values, html=True))
+    else:
+        text = merge.html_to_text(html)
+    # opens and clicks: only for a real send, and only when recipients can reach the app
+    base = public_base(db)
+    if send_id and base and campaign.get("tracking", 1):
+        html = tracking.instrument(db, html, base, send_id, skip=(unsub, base + "/u/"))
     headers = {"List-Unsubscribe": f"<{unsub}>"}
     if unsub.startswith("https://"):
         headers["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
     return {"subject": subject, "html": html, "text": text, "headers": headers}
+
+
+def footer_of(db: DB, campaign: dict) -> str:
+    """The footer's HTML: footer_html when given (preview of unsaved changes), else the chosen footer."""
+    if campaign.get("footer_html") is not None:
+        return campaign["footer_html"] or ""
+    return footers.html_of(db, campaign.get("footer_id"))
 
 
 def provider_row(db: DB, provider_id) -> dict:
@@ -184,7 +175,8 @@ def start_campaign(db: DB, cid: int) -> dict:
         raise ValueError("Il fornitore non ha un mittente (from)")
     if not camp["subject"].strip() or not (camp["html"].strip() or camp["text"].strip()):
         raise ValueError("Oggetto e testo sono obbligatori")
-    bad = merge.unknown_tags(db.field_keys(), camp["subject"], camp["html"], camp["text"])
+    bad = merge.unknown_tags(db.field_keys(), camp["subject"], camp["html"], camp["text"],
+                             footers.html_of(db, camp["footer_id"]), *utm.templates(camp["utm"]))
     if bad:
         raise ValueError("Merge tag sconosciuti: " + ", ".join(bad))
     targets = campaign_targets(camp)
@@ -211,7 +203,6 @@ def campaign_stats(db: DB, cid: int) -> dict:
     rows = db.q("SELECT status, COUNT(*) n FROM sends WHERE campaign_id=? GROUP BY status", (cid,))
     stats = {r["status"]: r["n"] for r in rows}
     stats["total"] = sum(stats.values())
-    stats["opened"] = db.one("SELECT COUNT(*) n FROM sends WHERE campaign_id=? AND opened_at IS NOT NULL", (cid,))["n"]
     return stats
 
 

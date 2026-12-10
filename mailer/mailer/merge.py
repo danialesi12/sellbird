@@ -80,7 +80,7 @@ def tags_used(*templates: str) -> set[str]:
             continue
         found |= {m.group(1).upper() for m in TAG_RE.finditer(t)}
         found |= {m.group(1).upper() for m in IF_RE.finditer(t)}
-    return found
+    return found - {"ELSE"}  # {{else}} is part of {{#if}}, not a field
 
 
 def unknown_tags(field_keys: set[str], *templates: str) -> list[str]:
