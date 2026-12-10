@@ -1,0 +1,9 @@
+fastapi>=0.115,<1
+uvicorn>=0.34,<1
+httpx>=0.27,<1
+# reads the IP-to-city database (pure Python)
+maxminddb>=2.5,<4
+# fastapi 0.165 breaks with opentelemetry-api 1.46
+opentelemetry-api<1.46
+# time zones for the opens export (Windows/slim images lack them)
+tzdata

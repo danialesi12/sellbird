@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#6c3cf5">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Mailer">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/static/icon-192.png">
+<title>Mailer</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">Mailer</div>
+  <div class="counts" id="counts"></div>
+</header>
+<nav id="nav" class="tabs">
+  <button data-view="contacts" class="on"><span class="ic">👥</span>Contatti</button>
+  <button data-view="lists"><span class="ic">📋</span>Liste</button>
+  <button data-view="campaigns"><span class="ic">✉️</span>Campagne</button>
+  <button data-view="analytics"><span class="ic">📊</span>Analisi</button>
+  <button data-view="settings"><span class="ic">⚙️</span>Impostazioni</button>
+</nav>
+<main id="main"></main>
+<div id="modal" class="modal" hidden><div class="modal-box" id="modal-box"></div></div>
+<div id="toast" class="toast" hidden></div>
+<script src="/static/app.js"></script>
+<script>
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+</script>
+</body>
+</html>
